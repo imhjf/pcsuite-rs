@@ -24,9 +24,8 @@ use anyhow::{Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, Mutex};
-use tokio::time::timeout;
-
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{timeout, Instant as TokioInstant};
 
 use pcsuite_crypto::{gcm_decrypt, gcm_encrypt};
 use pcsuite_net::ws::WsFrame;
@@ -34,7 +33,7 @@ use pcsuite_proto::clip::{self, PcInfo};
 use pcsuite_proto::ruying::{self, Parsed, RuyingFrame};
 
 use crate::config;
-use crate::session::ControlHandle;
+use crate::session::{ControlHandle, DeadReason};
 use crate::vdfs;
 use crate::wsconn::open_ws;
 
@@ -120,12 +119,12 @@ impl ClipLink {
 }
 
 pub(crate) struct Shared {
-    pc_key: String,
-    pc_iv: String,
+    pub(crate) pc_key: String,
+    pub(crate) pc_iv: String,
     phone_key: Option<String>,
     phone_iv: Option<String>,
     phone_id: String,
-    outgoing: Option<mpsc::Sender<Vec<u8>>>,
+    pub(crate) outgoing: Option<mpsc::Sender<Vec<u8>>>,
     last_text: Option<String>,
     recent: HashMap<String, Instant>,
     // ── image plane (vdfs) ──
@@ -139,15 +138,21 @@ pub(crate) struct Shared {
     last_image_sig: Option<String>,
     /// When false, incoming phone clipboard frames are read but NOT written to the
     /// OS clipboard (used to make the relay PC→phone only).
-    apply_incoming: bool,
+    pub(crate) apply_incoming: bool,
     /// 8904 link state, published to the session's watchers.
     link: watch::Sender<ClipLink>,
     /// The session's control WS, which carries clipboard text while 8904 is down
     /// (see [`clip::CLIPBOARD_TEXT_PREFIX`]). `None` for the standalone relay.
     control: Option<ControlHandle>,
+    /// Runtime cancellation signal: once `true`, tasks stop sending handshakes
+    /// and never write to the OS clipboard again.
+    cancel: watch::Receiver<bool>,
 }
 
 impl Shared {
+    fn is_cancelled(&self) -> bool {
+        *self.cancel.borrow()
+    }
     fn mark(&mut self, text: &str) {
         let now = Instant::now();
         self.recent.insert(text.to_string(), now);
@@ -218,6 +223,7 @@ fn extract_json_str(s: &str, key: &str) -> Option<String> {
 pub async fn run_clipboard(cfg: ClipboardConfig, backend: Arc<dyn ClipboardBackend>) -> Result<()> {
     let pc_key = rand_chars(32);
     let pc_iv = rand_chars(16);
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
     let shared = new_shared(
         pc_key.clone(),
         pc_iv.clone(),
@@ -226,6 +232,7 @@ pub async fn run_clipboard(cfg: ClipboardConfig, backend: Arc<dyn ClipboardBacke
         cfg.recv_from_phone,
         watch::channel(ClipLink::Pending).0,
         None,
+        cancel_rx,
     );
 
     // 8904 relay server (phone reverse-connects here)
@@ -253,8 +260,8 @@ pub async fn run_clipboard(cfg: ClipboardConfig, backend: Arc<dyn ClipboardBacke
                         }
                     }
                     Err(e) => {
-                        tracing::warn!(err = %e, "8904 accept failed");
-                        break;
+                        tracing::warn!(err = %e, "8904 accept failed; retrying");
+                        tokio::time::sleep(Duration::from_millis(200)).await;
                     }
                 }
             }
@@ -326,17 +333,33 @@ pub async fn run_clipboard(cfg: ClipboardConfig, backend: Arc<dyn ClipboardBacke
     Ok(())
 }
 
+/// Aborts the wrapped task when dropped, so aborting/dropping `handle_8904`
+/// (or its caller's future) never leaks the socket writer task.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Handle one phone 8904 connection: handshake, then decrypt incoming frames.
+/// Cleanup (`outgoing` cleared with ownership check, writer aborted and awaited,
+/// link published `Down` after `outgoing`) runs on *every* exit path: EOF, read
+/// error, frame/encrypt error, or outer task abort.
 async fn handle_8904(stream: TcpStream, shared: SharedRef, backend: Arc<dyn ClipboardBackend>) -> Result<()> {
     stream.set_nodelay(true).ok();
     let (mut rd, mut wr) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
-    {
+    let mut cancel = {
         let mut sh = shared.lock().await;
+        if sh.is_cancelled() {
+            return Ok(());
+        }
         sh.outgoing = Some(tx.clone());
-    }
+        sh.cancel.clone()
+    };
 
-    // writer task drains the outgoing queue
     let writer = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
             if wr.write_all(&frame).await.is_err() {
@@ -344,7 +367,37 @@ async fn handle_8904(stream: TcpStream, shared: SharedRef, backend: Arc<dyn Clip
             }
         }
     });
+    let mut writer_guard = AbortOnDrop(writer);
 
+    let result = run_8904_conn(&mut rd, &mut writer_guard.0, &tx, &shared, &backend, &mut cancel).await;
+
+    writer_guard.0.abort();
+    let _ = (&mut writer_guard.0).await;
+    drop(writer_guard);
+
+    let (cleared_current, link, cancelled) = {
+        let mut sh = shared.lock().await;
+        let current = sh.outgoing.as_ref().is_some_and(|cur| cur.same_channel(&tx));
+        if current {
+            sh.outgoing = None;
+        }
+        (current, sh.link.clone(), sh.is_cancelled())
+    };
+    drop(tx);
+    if cleared_current && !cancelled {
+        link.send_replace(ClipLink::Down);
+    }
+    result
+}
+
+async fn run_8904_conn(
+    rd: &mut tokio::net::tcp::OwnedReadHalf,
+    writer: &mut JoinHandle<()>,
+    tx: &mpsc::Sender<Vec<u8>>,
+    shared: &SharedRef,
+    backend: &Arc<dyn ClipboardBackend>,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<()> {
     // handshake: command:1 (announce) + command:5 (request clipboard), byteC=100
     {
         let (pc_key, pc_iv, phone_id) = {
@@ -431,11 +484,26 @@ async fn handle_8904(stream: TcpStream, shared: SharedRef, backend: Arc<dyn Clip
         }
     }
 
-    // read loop
+    // read loop; if the writer dies on a socket error, end the connection too.
     let mut buf: Vec<u8> = Vec::new();
     let mut tmp = [0u8; 65536];
-    loop {
-        let n = rd.read(&mut tmp).await?;
+    'read: loop {
+        let n = tokio::select! {
+            biased;
+            r = cancel.changed() => {
+                if r.is_err() || *cancel.borrow() {
+                    break 'read;
+                }
+                continue 'read;
+            }
+            r = &mut *writer => {
+                if let Err(e) = r {
+                    tracing::debug!(err = %e, "8904 writer task ended");
+                }
+                break 'read;
+            }
+            r = rd.read(&mut tmp) => r?,
+        };
         if n == 0 {
             break;
         }
@@ -444,7 +512,7 @@ async fn handle_8904(stream: TcpStream, shared: SharedRef, backend: Arc<dyn Clip
             match ruying::parse(&buf) {
                 Parsed::Frame(frame, used) => {
                     buf.drain(..used);
-                    on_frame(&frame, &shared, &backend).await;
+                    on_frame(&frame, shared, backend).await;
                 }
                 Parsed::NeedMore(_) => break,
                 Parsed::Invalid => {
@@ -458,12 +526,6 @@ async fn handle_8904(stream: TcpStream, shared: SharedRef, backend: Arc<dyn Clip
             }
         }
     }
-
-    {
-        let mut sh = shared.lock().await;
-        sh.outgoing = None;
-    }
-    writer.abort();
     Ok(())
 }
 
@@ -472,18 +534,27 @@ async fn handle_8904(stream: TcpStream, shared: SharedRef, backend: Arc<dyn Clip
 /// change, ours included, and with the control-WS path on top of 8904 the same
 /// text can arrive twice. `via` names the path, for the log.
 async fn apply_phone_text(shared: &SharedRef, backend: &Arc<dyn ClipboardBackend>, text: &str, via: &str) {
-    {
+    let cancel = {
         let mut sh = shared.lock().await;
-        if !sh.apply_incoming || sh.last_text.as_deref() == Some(text) || sh.recently_synced(text) {
+        if sh.is_cancelled() || !sh.apply_incoming || sh.last_text.as_deref() == Some(text) || sh.recently_synced(text) {
             return;
         }
         sh.last_text = Some(text.to_string());
         sh.mark(text);
-    }
+        sh.cancel.clone()
+    };
     let backend = backend.clone();
     let t = text.to_string();
-    let _ = tokio::task::spawn_blocking(move || backend.set_text(&t)).await;
-    tracing::info!(text = %preview(text), via, "[phone→PC] clipboard text → OS clipboard");
+    let applied = tokio::task::spawn_blocking(move || {
+        if *cancel.borrow() {
+            return false;
+        }
+        backend.set_text(&t).is_ok()
+    })
+    .await;
+    if matches!(applied, Ok(true)) {
+        tracing::info!(text = %preview(text), via, "[phone→PC] clipboard text → OS clipboard");
+    }
 }
 
 /// Process one inbound ruying frame (phone -> PC).
@@ -627,21 +698,32 @@ async fn on_frame(frame: &RuyingFrame, shared: &SharedRef, backend: &Arc<dyn Cli
 
 /// Fetch a phone image referenced by an 8904 frame and put it on the OS clipboard.
 async fn fetch_image_task(img: clip::ImageRef, shared: SharedRef, backend: Arc<dyn ClipboardBackend>) {
-    let (pk, piv, pid, host, port) = {
+    let (pk, piv, pid, host, port, mut cancel) = {
         let sh = shared.lock().await;
-        (sh.phone_key.clone(), sh.phone_iv.clone(), sh.phone_id.clone(), sh.fetch_host.clone(), sh.fetch_port)
+        if sh.is_cancelled() {
+            return;
+        }
+        (sh.phone_key.clone(), sh.phone_iv.clone(), sh.phone_id.clone(), sh.fetch_host.clone(), sh.fetch_port, sh.cancel.clone())
     };
     let (Some(pk), Some(piv)) = (pk, piv) else {
         tracing::warn!("image ref but no phone key yet; skipping fetch");
         return;
     };
-    let bytes = match vdfs::fetch(&host, port, &pk, &piv, &pid, &img.path).await {
+    let fetched = tokio::select! {
+        biased;
+        _ = cancel.changed() => return,
+        r = vdfs::fetch(&host, port, &pk, &piv, &pid, &img.path) => r,
+    };
+    let bytes = match fetched {
         Ok(b) => b,
         Err(e) => {
             tracing::warn!(err = %e, path = %img.path, "[phone→PC] image fetch failed");
             return;
         }
     };
+    if *cancel.borrow() {
+        return;
+    }
 
     // ── opt-in real-device probe (PCSUITE_VDFS_PROBE=1): the phone's vdfs port is
     // open right now (we just fetched), so exercise the new list_dir/stat against it.
@@ -675,13 +757,23 @@ async fn fetch_image_task(img: clip::ImageRef, shared: SharedRef, backend: Arc<d
     let n = bytes.len();
     let mime = mime_from_path(&img.path).to_string();
     let b = backend.clone();
-    let set = tokio::task::spawn_blocking(move || b.set_image(&bytes, &mime)).await;
+    let cancel_check = cancel.clone();
+    let set = tokio::task::spawn_blocking(move || {
+        if *cancel_check.borrow() {
+            return Err(anyhow::anyhow!("clipboard disabled"));
+        }
+        b.set_image(&bytes, &mime)
+    })
+    .await;
     match set {
         Ok(Ok(())) => {
             // record the resulting clipboard signature so the watcher won't bounce it back
             let b2 = backend.clone();
             if let Ok(Some(sig)) = tokio::task::spawn_blocking(move || b2.image_signature()).await {
-                shared.lock().await.last_image_sig = Some(sig);
+                let mut sh = shared.lock().await;
+                if !sh.is_cancelled() {
+                    sh.last_image_sig = Some(sig);
+                }
             }
             tracing::info!(path = %img.path, bytes = n, "[phone→PC] image → OS clipboard");
         }
@@ -690,18 +782,11 @@ async fn fetch_image_task(img: clip::ImageRef, shared: SharedRef, backend: Arc<d
     }
 }
 
-/// Where the watcher sends a text change.
-enum TextRoute {
-    /// An encrypted ruying frame for the 8904 relay.
-    Relay(mpsc::Sender<Vec<u8>>, Vec<u8>),
-    /// A `CLIPBOARD_TEXT:` message for the control WS.
-    Control(ControlHandle, String),
-}
-
 /// Poll the OS clipboard and forward changes to the phone (PC -> phone). Text is
 /// sent inline; an image is staged to a temp file and sent as a vdfs reference (the
 /// phone then fetches it from our 5679 server), which needs 8904.
 async fn watcher(shared: SharedRef, backend: Arc<dyn ClipboardBackend>, device_name: String) {
+    let mut cancel = shared.lock().await.cancel.clone();
     // seed last_text/image so we don't immediately resend whatever is already there
     {
         let b = backend.clone();
@@ -715,7 +800,19 @@ async fn watcher(shared: SharedRef, backend: Arc<dyn ClipboardBackend>, device_n
     }
 
     loop {
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        tokio::select! {
+            biased;
+            r = cancel.changed() => {
+                if r.is_err() || *cancel.borrow() {
+                    break;
+                }
+                continue;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(700)) => {}
+        }
+        if *cancel.borrow() {
+            break;
+        }
         let cur = {
             let b = backend.clone();
             tokio::task::spawn_blocking(move || b.get_text()).await.ok().flatten()
@@ -723,54 +820,76 @@ async fn watcher(shared: SharedRef, backend: Arc<dyn ClipboardBackend>, device_n
         let cur = cur.unwrap_or_default();
 
         if !cur.is_empty() {
-            // ── text ── over 8904 while the phone is connected there, otherwise as
-            // plain text on the control WS (the official desktop's fallback).
-            let to_send = {
-                let mut sh = shared.lock().await;
-                if sh.last_text.as_deref() == Some(cur.as_str()) || sh.recently_synced(&cur) {
-                    None
-                } else if let Some(tx) = sh.outgoing.clone() {
-                    sh.last_text = Some(cur.clone());
-                    sh.mark(&cur);
+            // Decide a route *without* touching last_text/mark yet. Dedup state is
+            // updated only once the frame is enqueued on 8904 or the control WS
+            // accepted the message, so a failed send is retried on the next tick.
+            let (relay, control_msg, relay_available, ws_fits) = {
+                let sh = shared.lock().await;
+                if sh.is_cancelled() || sh.last_text.as_deref() == Some(cur.as_str()) || sh.recently_synced(&cur) {
+                    continue;
+                }
+                let relay = sh.outgoing.clone().and_then(|tx| {
                     let pc_id = config::clip_pc_id();
                     let json =
                         clip::clip_text_json(&pc_id, &device_name, config::CLIP_NICK, &cur, now_ms());
                     match build_frame(json.as_bytes(), &sh.pc_key, &sh.pc_iv, &sh.phone_id, &pc_id, 2) {
-                        Ok(frame) => Some(TextRoute::Relay(tx, frame)),
+                        Ok(frame) => Some((tx, frame)),
                         Err(e) => {
                             tracing::warn!(err = %e, "build clipboard frame");
                             None
                         }
                     }
-                } else if let Some(control) = sh.control.clone() {
-                    sh.last_text = Some(cur.clone());
-                    match clip::control_clip_text(&cur) {
-                        Some(msg) => {
-                            sh.mark(&cur);
-                            Some(TextRoute::Control(control, msg))
-                        }
-                        None => {
-                            tracing::warn!(
-                                bytes = cur.len(),
-                                "[PC→phone] clipboard text too long for the control link and 8904 is down — not sent"
-                            );
-                            None
+                });
+                let relay_available = sh.outgoing.is_some();
+                let ws_msg = clip::control_clip_text(&cur);
+                let ws_fits = ws_msg.is_some();
+                let control_msg = sh.control.clone().zip(ws_msg);
+                (relay, control_msg, relay_available, ws_fits)
+            };
+
+            let mut sent = false;
+            if let Some((tx, frame)) = relay {
+                // `Ok` = enqueued (delivery unknown; never blindly re-send over WS).
+                // `Err` = explicitly NOT enqueued (channel closed; message returned
+                // unsent), so falling back to the control WS cannot duplicate it.
+                match tx.send(frame).await {
+                    Ok(()) => {
+                        let mut sh = shared.lock().await;
+                        sh.last_text = Some(cur.clone());
+                        sh.mark(&cur);
+                        sent = true;
+                        tracing::info!(text = %preview(&cur), "[PC→phone] clipboard text");
+                    }
+                    Err(_) => {
+                        // Drop the dead sender only if it is still the current one.
+                        let mut sh = shared.lock().await;
+                        if sh.outgoing.as_ref().is_some_and(|cur_tx| cur_tx.same_channel(&tx)) {
+                            sh.outgoing = None;
                         }
                     }
-                } else {
-                    None
                 }
-            };
-            match to_send {
-                Some(TextRoute::Relay(tx, frame)) => {
-                    let _ = tx.send(frame).await;
-                    tracing::info!(text = %preview(&cur), "[PC→phone] clipboard text");
+            }
+            if !sent {
+                if let Some((control, msg)) = control_msg {
+                    if control.send(msg).await.is_ok() {
+                        let mut sh = shared.lock().await;
+                        sh.last_text = Some(cur.clone());
+                        sh.mark(&cur);
+                        tracing::info!(text = %preview(&cur), "[PC→phone] clipboard text (control link)");
+                    }
+                } else if !ws_fits {
+                    if relay_available {
+                        tracing::warn!(
+                            bytes = cur.len(),
+                            "[PC→phone] clipboard text could not use 8904 and is too long for the control link — not sent"
+                        );
+                    } else {
+                        tracing::warn!(
+                            bytes = cur.len(),
+                            "[PC→phone] clipboard text too long for the control link and 8904 is down — not sent"
+                        );
+                    }
                 }
-                Some(TextRoute::Control(control, msg)) => {
-                    let _ = control.send(msg).await;
-                    tracing::info!(text = %preview(&cur), "[PC→phone] clipboard text (control link)");
-                }
-                None => {}
             }
             continue;
         }
@@ -807,8 +926,7 @@ async fn watcher(shared: SharedRef, backend: Arc<dyn ClipboardBackend>, device_n
         };
         let backslash = macpath.replace('/', "\\");
         let to_send = {
-            let mut sh = shared.lock().await;
-            sh.last_image_sig = Some(sig);
+            let sh = shared.lock().await;
             let pc_id = config::clip_pc_id();
             let json = clip::clip_image_ref_json(
                 &pc_id,
@@ -827,8 +945,12 @@ async fn watcher(shared: SharedRef, backend: Arc<dyn ClipboardBackend>, device_n
             }
         };
         if let Some((tx, frame)) = to_send {
-            let _ = tx.send(frame).await;
-            tracing::info!(bytes = bytes.len(), path = %macpath, "[PC→phone] clipboard image (ref → 5679 serve)");
+            if tx.send(frame).await.is_ok() {
+                shared.lock().await.last_image_sig = Some(sig);
+                tracing::info!(bytes = bytes.len(), path = %macpath, "[PC→phone] clipboard image (ref → 5679 serve)");
+            }
+        } else {
+            shared.lock().await.last_image_sig = Some(sig);
         }
     }
 }
@@ -850,6 +972,7 @@ pub(crate) fn new_shared(
     apply_incoming: bool,
     link: watch::Sender<ClipLink>,
     control: Option<ControlHandle>,
+    cancel: watch::Receiver<bool>,
 ) -> SharedRef {
     Arc::new(Mutex::new(Shared {
         pc_key,
@@ -867,6 +990,7 @@ pub(crate) fn new_shared(
         apply_incoming,
         link,
         control,
+        cancel,
     }))
 }
 
@@ -901,35 +1025,67 @@ fn write_clip_image(bytes: &[u8], ts: u64) -> Result<String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
-/// Spawn the 8904 accept loop (phone reverse-connections).
+/// Spawn the 8904 accept loop (phone reverse-connections). Connection handlers
+/// live in a `JoinSet` so dropping/aborting the accept task also drops every
+/// handler (and its writer). `accept()` errors are retried, never fatal.
 pub(crate) fn spawn_8904_server(
     listener: TcpListener,
     shared: SharedRef,
     backend: Arc<dyn ClipboardBackend>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let link = shared.lock().await.link.clone();
+        let (link, mut cancel) = {
+            let sh = shared.lock().await;
+            (sh.link.clone(), sh.cancel.clone())
+        };
+        let mut conns: JoinSet<()> = JoinSet::new();
         loop {
-            match listener.accept().await {
-                Ok((stream, addr)) => {
-                    tracing::info!(%addr, "phone connected to 8904");
-                    link.send_replace(ClipLink::Up);
-                    if let Err(e) = handle_8904(stream, shared.clone(), backend.clone()).await {
-                        tracing::warn!(err = %e, "8904 connection ended");
+            tokio::select! {
+                biased;
+                r = cancel.changed() => {
+                    if r.is_err() || *cancel.borrow() {
+                        break;
                     }
-                    // Info, not warn: a graceful disconnect ends it too, just
-                    // before this task is aborted.
-                    tracing::info!(
-                        "phone's 8904 connection closed; clipboard text goes over the control link until it reconnects"
-                    );
-                    link.send_replace(ClipLink::Down);
                 }
-                Err(e) => {
-                    tracing::warn!(err = %e, "8904 accept failed");
-                    break;
+                res = listener.accept() => {
+                    match res {
+                        Ok((stream, addr)) => {
+                            tracing::info!(%addr, "phone connected to 8904");
+                            link.send_replace(ClipLink::Up);
+                            let shared = shared.clone();
+                            let backend = backend.clone();
+                            conns.spawn(async move {
+                                if let Err(e) = handle_8904(stream, shared, backend).await {
+                                    tracing::warn!(err = %e, "8904 connection ended");
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            tracing::warn!(err = %e, "8904 accept failed; retrying");
+                            tokio::select! {
+                                _ = cancel.changed() => break,
+                                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                            }
+                        }
+                    }
+                }
+                Some(res) = conns.join_next(), if !conns.is_empty() => {
+                    if let Err(e) = res {
+                        if !e.is_cancelled() {
+                            tracing::warn!(err = %e, "8904 connection task failed");
+                        }
+                    }
+                    if link.borrow().eq(&ClipLink::Up) && conns.is_empty() {
+                        let still_connected = { shared.lock().await.outgoing.is_some() };
+                        if !still_connected {
+                            link.send_replace(ClipLink::Down);
+                        }
+                    }
                 }
             }
         }
+        conns.abort_all();
+        while conns.join_next().await.is_some() {}
     })
 }
 
@@ -979,77 +1135,329 @@ pub const SHADOW_STARTUP_RESENDS: u32 = 2;
 /// normally does within ~0.2s, over Wi-Fi and USB alike.
 pub const RELAY_CONNECT_WAIT: Duration = Duration::from_secs(5);
 
-/// Drive the SHADOW_LIKE handshake over a shared control channel: send `startup`,
-/// wait for the phone's key/iv, store them, send `ready`.
-///
-/// The reply comes from the phone's separate vdfs service, which PCSuite only
-/// forwards our `startup` to once vdfs has (re)bound and registered its callback
-/// — and that registration is torn down with every session. Seen on a real
-/// phone: a session closed and reopened a few seconds later got no reply at all,
-/// and the clipboard stayed dead until the user reconnected by hand. So a
-/// `startup` that goes unanswered is re-sent — the **same** message, same key/iv:
-/// rotating them is what a competing startup must never do, and re-parsing an
-/// identical one is idempotent on the phone (it resets its PC record and answers
-/// again with its own stable key). After the last re-send we keep listening,
-/// as before: a late answer is still an answer.
-pub(crate) async fn clip_handshake(control: ControlHandle, shared: SharedRef, startup_msg: String) {
-    use tokio::sync::broadcast::error::RecvError;
-    // Subscribe before sending, so we can't miss a reply to our own startup...
-    let mut rx = control.subscribe();
-    let _ = control.send(startup_msg.clone()).await;
-    // ...but the phone may have announced its key *before* we subscribed, so also
-    // check the retained last-SHADOW_LIKE.
-    if let Some(t) = control.last_shadow() {
-        if apply_shadow(&control, &shared, &t).await {
-            await_relay(&shared).await;
+/// Recovery cadence after a failed handshake round or an unexpected drop:
+/// 5 s settle debounce (no-op if the phone reconnects on its own), then 15 s /
+/// 60 s backoff between failed rounds, then 5-minute cooldowns. Budget resets
+/// only after `STABLE_UP_RESET` of continuous `Up`.
+pub(crate) const RECOVER_DEBOUNCE: Duration = Duration::from_secs(5);
+pub(crate) const RECOVER_BACKOFF_1: Duration = Duration::from_secs(15);
+pub(crate) const RECOVER_BACKOFF_2: Duration = Duration::from_secs(60);
+pub(crate) const RECOVER_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+pub(crate) const STABLE_UP_RESET: Duration = Duration::from_secs(60);
+
+/// Spawn the single per-runtime recovery coordinator. Re-sends the original
+/// `startup_msg` (same PC key/iv — idempotent on the phone) and applies only
+/// SHADOW replies arriving *after* the round's baseline sequence number.
+pub(crate) fn spawn_clipboard_supervisor(
+    control: ControlHandle,
+    shared: SharedRef,
+    startup_msg: String,
+    dead_rx: watch::Receiver<Option<DeadReason>>,
+) -> JoinHandle<()> {
+    tokio::spawn(run_clipboard_supervisor(control, shared, startup_msg, dead_rx))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitEnd {
+    Stop,
+    Timer,
+    LinkEvent,
+}
+
+async fn wait_until(
+    deadline: TokioInstant,
+    cancel: &mut watch::Receiver<bool>,
+    dead: &mut watch::Receiver<Option<DeadReason>>,
+    link: &mut watch::Receiver<ClipLink>,
+) -> WaitEnd {
+    if *cancel.borrow() || dead.borrow().is_some() || *link.borrow() == ClipLink::Off {
+        return WaitEnd::Stop;
+    }
+    tokio::select! {
+        biased;
+        r = cancel.changed() => {
+            let _ = r;
+            WaitEnd::Stop
+        }
+        r = dead.changed() => {
+            let _ = r;
+            WaitEnd::Stop
+        }
+        r = link.changed() => {
+            if r.is_err() { WaitEnd::Stop } else { WaitEnd::LinkEvent }
+        }
+        _ = tokio::time::sleep_until(deadline) => WaitEnd::Timer,
+    }
+}
+
+enum RoundOutcome {
+    Up,
+    Failed,
+    Stop,
+}
+
+async fn run_clipboard_supervisor(
+    control: ControlHandle,
+    shared: SharedRef,
+    startup_msg: String,
+    mut dead_rx: watch::Receiver<Option<DeadReason>>,
+) {
+    let (mut cancel_rx, mut link_rx) = {
+        let sh = shared.lock().await;
+        (sh.cancel.clone(), sh.link.subscribe())
+    };
+    let mut failures: u32 = 0;
+    let mut initial = true;
+
+    'outer: loop {
+        if *cancel_rx.borrow() || dead_rx.borrow().is_some() {
             return;
         }
-    }
-    let mut resent = 0u32;
-    // A fixed deadline, not a per-message timeout: the phone echoes other
-    // control text (our own startup among it) and that must not keep pushing
-    // the re-send out. `None` once the last re-send's window has passed too.
-    let mut deadline = Some(tokio::time::Instant::now() + SHADOW_REPLY_WAIT);
-    loop {
-        let next = match deadline {
-            Some(d) => match tokio::time::timeout_at(d, rx.recv()).await {
-                Ok(r) => r,
-                Err(_) if resent < SHADOW_STARTUP_RESENDS => {
-                    resent += 1;
-                    tracing::warn!(
-                        attempt = resent + 1,
-                        "clipboard: no phone key within {}s — re-sending SHADOW_LIKE startup (same key/iv)",
-                        SHADOW_REPLY_WAIT.as_secs()
-                    );
-                    let _ = control.send(startup_msg.clone()).await;
-                    deadline = Some(tokio::time::Instant::now() + SHADOW_REPLY_WAIT);
-                    if resent == SHADOW_STARTUP_RESENDS {
-                        tracing::warn!(
-                            "clipboard: last re-send; if the phone stays silent the clipboard is off for this session (reconnect to retry)"
-                        );
+        // Up monitoring: only 60 s of *continuous* Up resets the failure budget.
+        if *link_rx.borrow() == ClipLink::Up {
+            initial = false;
+            let up_since = TokioInstant::now();
+            loop {
+                match wait_until(up_since + STABLE_UP_RESET, &mut cancel_rx, &mut dead_rx, &mut link_rx).await {
+                    WaitEnd::Stop => return,
+                    WaitEnd::Timer => {
+                        failures = 0;
+                        continue 'outer;
                     }
-                    continue;
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        "clipboard: the phone never answered the handshake — text goes over the control link, images are off"
-                    );
-                    shared.lock().await.link.send_replace(ClipLink::Down);
-                    deadline = None;
-                    continue;
-                }
-            },
-            None => rx.recv().await,
-        };
-        match next {
-            Ok(t) => {
-                if apply_shadow(&control, &shared, &t).await {
-                    await_relay(&shared).await;
-                    return;
+                    WaitEnd::LinkEvent => {
+                        if *link_rx.borrow() == ClipLink::Up {
+                            continue;
+                        }
+                        break;
+                    }
                 }
             }
-            Err(RecvError::Lagged(_)) => {}
-            Err(RecvError::Closed) => return,
+        }
+
+        // Settle debounce after a runtime drop (skipped for the very first enable
+        // handshake so initial arming keeps its immediate startup). Any self-
+        // reconnect during the window cancels recovery with zero `startup` sent.
+        if !initial {
+            let until = TokioInstant::now() + RECOVER_DEBOUNCE;
+            loop {
+                match wait_until(until, &mut cancel_rx, &mut dead_rx, &mut link_rx).await {
+                    WaitEnd::Stop => return,
+                    WaitEnd::Timer => break,
+                    WaitEnd::LinkEvent => {
+                        if *link_rx.borrow() == ClipLink::Up {
+                            continue 'outer;
+                        }
+                    }
+                }
+            }
+        }
+
+        loop {
+            if *cancel_rx.borrow() || dead_rx.borrow().is_some() {
+                return;
+            }
+            if *link_rx.borrow() == ClipLink::Up {
+                continue 'outer;
+            }
+            let allow_cached = initial;
+            initial = false;
+            match run_handshake_round(
+                &control,
+                &shared,
+                &startup_msg,
+                allow_cached,
+                &mut cancel_rx,
+                &mut dead_rx,
+                &mut link_rx,
+            )
+            .await
+            {
+                RoundOutcome::Up => continue 'outer,
+                RoundOutcome::Stop => return,
+                RoundOutcome::Failed => {
+                    shared.lock().await.link.send_if_modified(|l| {
+                        if *l == ClipLink::Up || *l == ClipLink::Off {
+                            return false;
+                        }
+                        *l = ClipLink::Down;
+                        true
+                    });
+                    let delay = match failures {
+                        0 => RECOVER_BACKOFF_1,
+                        1 => RECOVER_BACKOFF_2,
+                        _ => RECOVER_COOLDOWN,
+                    };
+                    failures = failures.saturating_add(1);
+                    tracing::warn!(
+                        delay_s = delay.as_secs(),
+                        failures,
+                        "clipboard: handshake round did not bring up 8904; retrying after backoff"
+                    );
+                    let until = TokioInstant::now() + delay;
+                    loop {
+                        match wait_until(until, &mut cancel_rx, &mut dead_rx, &mut link_rx).await {
+                            WaitEnd::Stop => return,
+                            WaitEnd::Timer => break,
+                            WaitEnd::LinkEvent => {
+                                if *link_rx.borrow() == ClipLink::Up {
+                                    continue 'outer;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn send_control_interruptible(
+    control: &ControlHandle,
+    msg: String,
+    cancel: &mut watch::Receiver<bool>,
+    dead: &mut watch::Receiver<Option<DeadReason>>,
+) -> bool {
+    tokio::select! {
+        biased;
+        r = cancel.changed() => { let _ = r; false }
+        r = dead.changed() => { let _ = r; false }
+        r = tokio::time::timeout(Duration::from_secs(2), control.send(msg)) => matches!(r, Ok(Ok(()))),
+    }
+}
+
+/// One handshake round: send `startup` up to `1 + SHADOW_STARTUP_RESENDS` times
+/// (same message/key/iv), accept only replies with sequence > `round_base_seq`,
+/// send `ready`, then give 8904 `RELAY_CONNECT_WAIT` to connect. Throughout the
+/// whole round (including the 5 s relay wait), an existing `Up` or a fresh phone
+/// connection immediately aborts the round without another `startup`.
+async fn run_handshake_round(
+    control: &ControlHandle,
+    shared: &SharedRef,
+    startup_msg: &str,
+    allow_cached_shadow: bool,
+    cancel: &mut watch::Receiver<bool>,
+    dead: &mut watch::Receiver<Option<DeadReason>>,
+    link: &mut watch::Receiver<ClipLink>,
+) -> RoundOutcome {
+    if *cancel.borrow() || dead.borrow().is_some() {
+        return RoundOutcome::Stop;
+    }
+    if *link.borrow() == ClipLink::Up {
+        return RoundOutcome::Up;
+    }
+    let mut seq_rx = control.shadow_seq_watch();
+    let round_base_seq = seq_rx.borrow_and_update().0;
+
+    let round_started = TokioInstant::now();
+    for attempt in 0..=SHADOW_STARTUP_RESENDS {
+        if *cancel.borrow() || dead.borrow().is_some() {
+            return RoundOutcome::Stop;
+        }
+        if *link.borrow() == ClipLink::Up {
+            return RoundOutcome::Up;
+        }
+        if attempt > 0 {
+            tracing::warn!(
+                attempt = attempt + 1,
+                "clipboard: no new phone reply within {}s — re-sending SHADOW_LIKE startup (same key/iv)",
+                SHADOW_REPLY_WAIT.as_secs()
+            );
+        }
+        if !send_control_interruptible(control, startup_msg.to_string(), cancel, dead).await {
+            return RoundOutcome::Stop;
+        }
+        if attempt == 0 && allow_cached_shadow {
+            // Compatibility with the initial arming: the phone may have announced
+            // before we recorded the baseline. Only round 0 accepts this retained
+            // value; recovery rounds require seq > round_base_seq.
+            if let Some(t) = control.last_shadow() {
+                if clip::parse_shadow_reply(&t).is_some() && apply_shadow(control, shared, &t).await {
+                    return await_relay_round(shared, &mut seq_rx, round_base_seq, cancel, dead, link).await;
+                }
+            }
+        }
+
+        let deadline = round_started + SHADOW_REPLY_WAIT * (attempt + 1);
+        loop {
+            tokio::select! {
+                biased;
+                r = cancel.changed() => { let _ = r; return RoundOutcome::Stop; }
+                r = dead.changed() => { let _ = r; return RoundOutcome::Stop; }
+                r = link.changed() => {
+                    if r.is_err() { return RoundOutcome::Stop; }
+                    if *link.borrow() == ClipLink::Up { return RoundOutcome::Up; }
+                }
+                r = seq_rx.changed() => {
+                    if r.is_err() { return RoundOutcome::Stop; }
+                    let (seq, text) = seq_rx.borrow_and_update().clone();
+                    if seq > round_base_seq {
+                        if let Some(t) = text {
+                            if clip::parse_shadow_reply(&t).is_some() {
+                                if apply_shadow(control, shared, &t).await {
+                                    return await_relay_round(shared, &mut seq_rx, seq, cancel, dead, link).await;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => break,
+            }
+        }
+    }
+
+    tracing::warn!(
+        "clipboard: phone never answered this handshake round — text goes over the control link while images stay on 8904"
+    );
+    RoundOutcome::Failed
+}
+
+async fn await_relay_round(
+    shared: &SharedRef,
+    seq_rx: &mut watch::Receiver<(u64, Option<String>)>,
+    mut last_seq: u64,
+    cancel: &mut watch::Receiver<bool>,
+    dead: &mut watch::Receiver<Option<DeadReason>>,
+    link: &mut watch::Receiver<ClipLink>,
+) -> RoundOutcome {
+    let deadline = TokioInstant::now() + RELAY_CONNECT_WAIT;
+    loop {
+        if *cancel.borrow() || dead.borrow().is_some() {
+            return RoundOutcome::Stop;
+        }
+        if *link.borrow() == ClipLink::Up {
+            return RoundOutcome::Up;
+        }
+        tokio::select! {
+            biased;
+            r = cancel.changed() => { let _ = r; return RoundOutcome::Stop; }
+            r = dead.changed() => { let _ = r; return RoundOutcome::Stop; }
+            r = link.changed() => {
+                if r.is_err() { return RoundOutcome::Stop; }
+                if *link.borrow() == ClipLink::Up { return RoundOutcome::Up; }
+            }
+            r = seq_rx.changed() => {
+                if r.is_err() { return RoundOutcome::Stop; }
+                let (seq, text) = seq_rx.borrow_and_update().clone();
+                if seq > last_seq {
+                    last_seq = seq;
+                    if let Some(t) = text {
+                        if let Some(sess) = clip::parse_shadow_reply(&t) {
+                            let mut sh = shared.lock().await;
+                            sh.phone_key = Some(sess.key);
+                            sh.phone_iv = Some(sess.iv);
+                            sh.phone_id = sess.mobile_device_id;
+                            tracing::info!("clipboard: updated phone key/iv from newer reply while awaiting 8904");
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                tracing::warn!(
+                    secs = RELAY_CONNECT_WAIT.as_secs(),
+                    "clipboard: phone answered but didn't connect to 8904 in time"
+                );
+                return RoundOutcome::Failed;
+            }
         }
     }
 }
@@ -1061,36 +1469,504 @@ async fn apply_shadow(control: &ControlHandle, shared: &SharedRef, t: &str) -> b
     };
     {
         let mut sh = shared.lock().await;
+        if sh.is_cancelled() {
+            return false;
+        }
         sh.phone_key = Some(sess.key);
         sh.phone_iv = Some(sess.iv);
         sh.phone_id = sess.mobile_device_id;
     }
-    let _ = control.send(clip::shadow_ready()).await;
+    let _ = timeout(Duration::from_secs(2), control.send(clip::shadow_ready())).await;
     tracing::info!("clipboard: phone key received; sent SHADOW_LIKE ready");
     true
 }
 
-/// After `ready`: give the phone [`RELAY_CONNECT_WAIT`] to connect to 8904, and
-/// mark the link down if it doesn't. The handshake alone proves nothing — the
-/// phone can answer it and still never connect back, without a single error
-/// anywhere; text then falls back to the control WS and images stop.
-async fn await_relay(shared: &SharedRef) {
-    let link = shared.lock().await.link.clone();
-    let mut rx = link.subscribe();
-    let up = tokio::time::timeout(RELAY_CONNECT_WAIT, rx.wait_for(|l| *l == ClipLink::Up)).await;
-    if matches!(up, Ok(Ok(_))) {
-        return;
+#[cfg(test)]
+pub(crate) mod testutil {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    pub(crate) struct TestBackend {
+        text: std::sync::Mutex<Option<String>>,
+        pub(crate) set_count: AtomicUsize,
     }
-    tracing::warn!(
-        "clipboard: phone answered the handshake but didn't connect to 8904 within {}s — text goes over the control link, images are off",
-        RELAY_CONNECT_WAIT.as_secs()
-    );
-    // Unless it connected in the meantime.
-    link.send_if_modified(|l| {
-        if *l == ClipLink::Up {
-            return false;
+
+    impl TestBackend {
+        pub(crate) fn with_text(t: &str) -> Arc<Self> {
+            Arc::new(Self {
+                text: std::sync::Mutex::new(Some(t.to_string())),
+                set_count: AtomicUsize::new(0),
+            })
         }
-        *l = ClipLink::Down;
-        true
-    });
+
+        pub(crate) fn set_local(&self, t: &str) {
+            *self.text.lock().unwrap() = Some(t.to_string());
+        }
+    }
+
+    impl ClipboardBackend for TestBackend {
+        fn get_text(&self) -> Option<String> {
+            self.text.lock().unwrap().clone()
+        }
+        fn set_text(&self, text: &str) -> Result<()> {
+            *self.text.lock().unwrap() = Some(text.to_string());
+            self.set_count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    pub(crate) fn shadow_reply_json(key: &str, iv: &str, device_id: &str) -> String {
+        format!(
+            "SHADOW_LIKE:{}",
+            serde_json::json!({
+                "type": "shadow",
+                "data": { "mobileDeviceInfo": { "key": key, "iv": iv, "mobileDeviceId": device_id } }
+            })
+        )
+    }
+
+    pub(crate) fn push_phone_reply(shadow_tx: &watch::Sender<(u64, Option<String>)>, key: &str, id: &str) {
+        let msg = shadow_reply_json(key, "iv1234567890123", id);
+        shadow_tx.send_modify(|(seq, cur)| {
+            *seq += 1;
+            *cur = Some(msg);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testutil::{push_phone_reply, shadow_reply_json, TestBackend};
+    use super::*;
+    use crate::session::Outbound;
+    use tokio::net::TcpListener;
+    use tokio::time::advance;
+
+    fn make_shared(control: Option<ControlHandle>) -> SharedRef {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        std::mem::forget(cancel_tx); // keep sender alive for tests that never cancel via tx
+        new_shared(
+            "0123456789abcdef0123456789abcdef".into(),
+            "fedcba9876543210".into(),
+            "127.0.0.1".into(),
+            10382,
+            true,
+            watch::channel(ClipLink::Up).0,
+            control,
+            cancel_rx,
+        )
+    }
+
+    async fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (client, server)
+    }
+
+    async fn wait_outgoing_set(shared: &SharedRef) -> mpsc::Sender<Vec<u8>> {
+        for _ in 0..200 {
+            if let Some(tx) = shared.lock().await.outgoing.clone() {
+                return tx;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("outgoing was never installed");
+    }
+
+    #[tokio::test]
+    async fn handle_8904_eof_cleans_route_and_closes_writer() {
+        let shared = make_shared(None);
+        let backend = TestBackend::with_text("init");
+        let (mut client, server) = pair().await;
+        shared.lock().await.link.send_replace(ClipLink::Up);
+
+        let h = tokio::spawn(handle_8904(server, shared.clone(), backend));
+        let tx_before = wait_outgoing_set(&shared).await;
+        assert!(shared.lock().await.outgoing.is_some());
+
+        // Half-close client write -> server read sees clean EOF (n == 0).
+        client.shutdown().await.unwrap();
+        timeout(Duration::from_secs(3), h).await.unwrap().unwrap().unwrap();
+
+        let sh = shared.lock().await;
+        assert!(sh.outgoing.is_none(), "outgoing must be cleared on EOF");
+        assert_eq!(*sh.link.borrow(), ClipLink::Down, "link must be Down after cleanup");
+        drop(sh);
+        drop(tx_before);
+
+        // Writer task aborted and socket dropped: client sees EOF (read returns 0),
+        // not an open socket kept alive by a leaked writer task.
+        let saw_eof = timeout(Duration::from_secs(2), async {
+            let mut chunk = [0u8; 1024];
+            loop {
+                match client.read(&mut chunk).await {
+                    Ok(0) => return true,
+                    Ok(_) => continue, // drain queued handshake frames until closed
+                    Err(_) => return true, // connection closed/reset by server teardown
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(saw_eof, "server write half must be closed once writer is terminated");
+    }
+
+    #[tokio::test]
+    async fn handle_8904_tcp_reset_still_cleans_route() {
+        let shared = make_shared(None);
+        let backend = TestBackend::with_text("init");
+        let (client, server) = pair().await;
+        shared.lock().await.link.send_replace(ClipLink::Up);
+
+        let h = tokio::spawn(handle_8904(server, shared.clone(), backend));
+        wait_outgoing_set(&shared).await;
+
+        // Force RST via SO_LINGER=0 so the server's read returns ECONNRESET (`?`).
+        let sock = socket2::SockRef::from(&client);
+        sock.set_linger(Some(Duration::ZERO)).unwrap();
+        drop(sock);
+        drop(client);
+
+        let res = timeout(Duration::from_secs(3), h).await.unwrap().unwrap();
+        assert!(res.is_err(), "TCP RST read error should surface Err from inner loop");
+        let sh = shared.lock().await;
+        assert!(sh.outgoing.is_none(), "outgoing must be cleared even on RST error (`?` path)");
+        assert_eq!(*sh.link.borrow(), ClipLink::Down);
+    }
+
+    #[tokio::test]
+    async fn handle_8904_old_exit_preserves_new_connection_sender() {
+        let shared = make_shared(None);
+        let backend = TestBackend::with_text("init");
+        let (client_a, server_a) = pair().await;
+        shared.lock().await.link.send_replace(ClipLink::Up);
+        let ha = tokio::spawn(handle_8904(server_a, shared.clone(), backend.clone()));
+        let tx_a = wait_outgoing_set(&shared).await;
+
+        let (client_b, server_b) = pair().await;
+        let hb = tokio::spawn(handle_8904(server_b, shared.clone(), backend.clone()));
+        let mut tx_b = None;
+        for _ in 0..200 {
+            let cur = shared.lock().await.outgoing.clone();
+            if let Some(cur) = cur {
+                if !cur.same_channel(&tx_a) {
+                    tx_b = Some(cur);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let tx_b = tx_b.expect("B replaced outgoing with its own sender");
+        assert!(!tx_b.same_channel(&tx_a));
+
+        // Close A while B is the active sender: A's cleanup must NOT clear B nor set Down.
+        drop(client_a);
+        let _ = timeout(Duration::from_secs(3), ha).await.unwrap().unwrap();
+
+        {
+            let sh = shared.lock().await;
+            let out = sh.outgoing.as_ref().expect("B's outgoing still installed");
+            assert!(!out.same_channel(&tx_a), "stale sender A must not remain");
+            assert_eq!(*sh.link.borrow(), ClipLink::Up, "stale exit must not publish Down over B");
+        }
+
+        drop(client_b);
+        let _ = timeout(Duration::from_secs(3), hb).await.unwrap().unwrap();
+        let sh = shared.lock().await;
+        assert!(sh.outgoing.is_none(), "current connection B cleanup clears outgoing");
+        assert_eq!(*sh.link.borrow(), ClipLink::Down);
+    }
+
+    async fn collect_out(out_rx: &mut mpsc::Receiver<Outbound>) -> Vec<String> {
+        let mut v = Vec::new();
+        while let Ok(item) = out_rx.try_recv() {
+            v.push(item.text);
+        }
+        v
+    }
+
+    #[tokio::test]
+    async fn watcher_falls_back_to_control_ws_when_outgoing_closed() {
+        let (control, mut out_rx, _in_tx, _shadow_tx) = ControlHandle::test_control();
+        let shared = make_shared(Some(control));
+        let (dead_tx, _rx) = mpsc::channel::<Vec<u8>>(4);
+        drop(_rx);
+        shared.lock().await.outgoing = Some(dead_tx);
+
+        let backend = TestBackend::with_text("initial");
+        let wh = spawn_watcher(shared.clone(), backend.clone(), "Mac".into());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        backend.set_local("fallback-text-1");
+
+        let mut got = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while got.iter().all(|m: &String| clip::control_clip_text_from(m) != Some("fallback-text-1")) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "watcher never fell back to control WS");
+            match timeout(remaining, out_rx.recv()).await {
+                Ok(Some(item)) => got.push(item.text),
+                _ => panic!("watcher fallback timed out"),
+            }
+        }
+        assert_eq!(got.iter().filter(|m| clip::control_clip_text_from(m) == Some("fallback-text-1")).count(), 1);
+
+        // Dedup state was updated after WS success -> no repeat pushes on later ticks.
+        let extra = timeout(Duration::from_millis(1500), out_rx.recv()).await;
+        assert!(extra.is_err(), "already-sent text must not be re-pushed (got {extra:?})");
+        assert!(shared.lock().await.outgoing.is_none(), "closed outgoing sender is dropped");
+        wh.abort();
+        let _ = wh.await;
+    }
+
+    #[tokio::test]
+    async fn watcher_uses_healthy_relay_without_ws_duplicate() {
+        let (control, mut out_rx, _in_tx, _shadow_tx) = ControlHandle::test_control();
+        let shared = make_shared(Some(control));
+        let (tx_ok, mut rx_ok) = mpsc::channel::<Vec<u8>>(16);
+        shared.lock().await.outgoing = Some(tx_ok);
+
+        let backend = TestBackend::with_text("initial");
+        let wh = spawn_watcher(shared.clone(), backend.clone(), "Mac".into());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        backend.set_local("via-8904-relay");
+
+        let frame = timeout(Duration::from_secs(3), rx_ok.recv()).await.unwrap().expect("frame on 8904");
+        assert!(!frame.is_empty());
+        assert_eq!(shared.lock().await.last_text.as_deref(), Some("via-8904-relay"));
+        let ws = timeout(Duration::from_millis(1200), out_rx.recv()).await;
+        assert!(ws.is_err(), "enqueued on 8904 must not also be sent on WS (got {ws:?})");
+        wh.abort();
+        let _ = wh.await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_shared_blocks_late_clipboard_writes() {
+        let (_link_tx, _lrx) = watch::channel(ClipLink::Off);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let shared = new_shared(
+            "0123456789abcdef0123456789abcdef".into(),
+            "fedcba9876543210".into(),
+            "127.0.0.1".into(),
+            10382,
+            true,
+            _link_tx,
+            None,
+            cancel_rx,
+        );
+        cancel_tx.send_replace(true);
+        let concrete = TestBackend::with_text("before");
+        let backend: Arc<dyn ClipboardBackend> = concrete.clone();
+        apply_phone_text(&shared, &backend, "late-text", "test").await;
+        assert_eq!(concrete.set_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(concrete.get_text().as_deref(), Some("before"));
+    }
+
+    // ── Recovery supervisor (virtual clock, pure channels — no sockets) ──
+
+    fn startup_count(msgs: &[String], startup: &str) -> usize {
+        msgs.iter().filter(|m| m.as_str() == startup).count()
+    }
+
+    async fn pump() {
+        for _ in 0..30 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn drain_texts(rx: &mut mpsc::Receiver<Outbound>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            out.push(item.text);
+        }
+        out
+    }
+
+    async fn step_secs(rx: &mut mpsc::Receiver<Outbound>, secs: u64) -> Vec<String> {
+        advance(Duration::from_secs(secs)).await;
+        pump().await;
+        drain_texts(rx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_self_reconnect_in_debounce_sends_no_startup() {
+        let (control, mut out_rx, _in_tx, _shadow_tx) = ControlHandle::test_control();
+        let shared = make_shared(Some(control.clone()));
+        let (dead_tx, dead_rx) = watch::channel(None);
+        let _keep_dead = dead_tx;
+        shared.lock().await.link.send_replace(ClipLink::Up);
+
+        let sup = spawn_clipboard_supervisor(control, shared.clone(), "TEST_STARTUP".into(), dead_rx);
+        pump().await;
+        assert_eq!(drain_texts(&mut out_rx).len(), 0);
+
+        // Drop from Up -> 5s debounce; phone reconnects at t=3s on its own.
+        shared.lock().await.link.send_replace(ClipLink::Down);
+        pump().await;
+        let m = step_secs(&mut out_rx, 3).await;
+        assert_eq!(startup_count(&m, "TEST_STARTUP"), 0);
+        shared.lock().await.link.send_replace(ClipLink::Up);
+        pump().await;
+        let m = step_secs(&mut out_rx, 120).await;
+        assert_eq!(startup_count(&m, "TEST_STARTUP"), 0, "no startup after phone self-reconnected in debounce");
+
+        // Now drop again and let the 5s debounce fully elapse -> one startup round starts.
+        shared.lock().await.link.send_replace(ClipLink::Down);
+        pump().await;
+        let m = step_secs(&mut out_rx, 4).await;
+        assert_eq!(startup_count(&m, "TEST_STARTUP"), 0);
+        let m = step_secs(&mut out_rx, 1).await;
+        assert_eq!(startup_count(&m, "TEST_STARTUP"), 1);
+        sup.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_ignores_stale_shadow_updates_params_and_resets_budget() {
+        let (control, mut out_rx, _in_tx, shadow_tx) = ControlHandle::test_control();
+        // Pre-existing stale reply in last_shadow (seq = 1) before recovery starts.
+        push_phone_reply(&shadow_tx, "stale_key_0123456789abcdef01234", "old_phone_id");
+        assert!(control.last_shadow().is_some());
+
+        let shared = make_shared(Some(control.clone()));
+        let (_dead_tx, dead_rx) = watch::channel(None);
+        shared.lock().await.link.send_replace(ClipLink::Up);
+        let sup = spawn_clipboard_supervisor(control, shared.clone(), "TEST_STARTUP".into(), dead_rx);
+        pump().await;
+        assert!(drain_texts(&mut out_rx).is_empty());
+
+        // Drop link -> after 5s debounce round 1 starts; stale reply must NOT satisfy it.
+        shared.lock().await.link.send_replace(ClipLink::Down);
+        pump().await;
+        assert_eq!(startup_count(&step_secs(&mut out_rx, 5).await, "TEST_STARTUP"), 1);
+        assert_eq!(startup_count(&step_secs(&mut out_rx, 3).await, "TEST_STARTUP"), 1);
+        assert_eq!(startup_count(&step_secs(&mut out_rx, 3).await, "TEST_STARTUP"), 1);
+        assert!(shared.lock().await.phone_key.is_none(), "stale reply key must never be applied");
+        // t = 14s: 3rd attempt's 3s window expires -> round 1 fails, 15s backoff begins.
+        assert_eq!(startup_count(&step_secs(&mut out_rx, 3).await, "TEST_STARTUP"), 0);
+
+        // 15s backoff (not 60s on first failure), then round 2 attempt 1.
+        assert_eq!(startup_count(&step_secs(&mut out_rx, 14).await, "TEST_STARTUP"), 0);
+        assert_eq!(startup_count(&step_secs(&mut out_rx, 1).await, "TEST_STARTUP"), 1);
+
+        // Fresh reply (seq = 2 > baseline 1) arrives -> params updated and ready sent.
+        push_phone_reply(&shadow_tx, "fresh_key_0123456789abcdef0123456", "new_phone_id");
+        pump().await;
+        let msgs = drain_texts(&mut out_rx);
+        let ready = clip::shadow_ready();
+        assert!(msgs.contains(&ready), "ready must be sent on fresh reply, got {msgs:?}");
+        {
+            let sh = shared.lock().await;
+            assert_eq!(sh.phone_key.as_deref(), Some("fresh_key_0123456789abcdef0123456"));
+            assert_eq!(sh.phone_id, "new_phone_id");
+        }
+
+        // Phone connects to 8904 within 5s -> handshake round finishes cleanly.
+        shared.lock().await.link.send_replace(ClipLink::Up);
+        pump().await;
+        // Stable Up for 61s (> 60s reset threshold) -> no startups, budget resets.
+        let m = step_secs(&mut out_rx, 61).await;
+        assert_eq!(startup_count(&m, "TEST_STARTUP"), 0);
+
+        // Drop after stable Up -> 5s debounce -> startup, then one failed round (9s)
+        // must fall back to 15s backoff (budget was reset by the stable Up).
+        shared.lock().await.link.send_replace(ClipLink::Down);
+        pump().await;
+        assert_eq!(startup_count(&step_secs(&mut out_rx, 5).await, "TEST_STARTUP"), 1);
+        assert_eq!(startup_count(&step_secs(&mut out_rx, 9).await, "TEST_STARTUP"), 2);
+        assert_eq!(startup_count(&step_secs(&mut out_rx, 15).await, "TEST_STARTUP"), 1);
+        sup.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_backoff_cooldown_and_up_interrupts_cooldown() {
+        let (control, mut out_rx, _in_tx, _shadow_tx) = ControlHandle::test_control();
+        let shared = make_shared(Some(control.clone()));
+        let (_dead_tx, dead_rx) = watch::channel(None);
+        shared.lock().await.link.send_replace(ClipLink::Pending);
+        let sup = spawn_clipboard_supervisor(control, shared.clone(), "TEST_STARTUP".into(), dead_rx);
+        pump().await;
+        assert_eq!(startup_count(&drain_texts(&mut out_rx), "TEST_STARTUP"), 1);
+
+        // Round 1 fails at t=9s -> 15s backoff.
+        assert_eq!(startup_count(&step_secs(&mut out_rx, 9).await, "TEST_STARTUP"), 2);
+        assert_eq!(startup_count(&step_secs(&mut out_rx, 15).await, "TEST_STARTUP"), 1);
+        // Round 2 fails after 9s -> 60s backoff.
+        assert_eq!(startup_count(&step_secs(&mut out_rx, 9).await, "TEST_STARTUP"), 2);
+        assert_eq!(startup_count(&step_secs(&mut out_rx, 59).await, "TEST_STARTUP"), 0);
+        assert_eq!(startup_count(&step_secs(&mut out_rx, 1).await, "TEST_STARTUP"), 1);
+        // Round 3 fails after 9s -> 5-minute cooldown (300s).
+        assert_eq!(startup_count(&step_secs(&mut out_rx, 9).await, "TEST_STARTUP"), 2);
+        assert_eq!(startup_count(&step_secs(&mut out_rx, 299).await, "TEST_STARTUP"), 0);
+        assert_eq!(startup_count(&step_secs(&mut out_rx, 1).await, "TEST_STARTUP"), 1);
+
+        // Next failure enters cooldown again; during cooldown phone self-connects to
+        // 8904 (link Up) -> cooldown aborted immediately, and even long time passing
+        // never sends another startup while Up.
+        assert_eq!(startup_count(&step_secs(&mut out_rx, 9).await, "TEST_STARTUP"), 2);
+        assert_eq!(startup_count(&step_secs(&mut out_rx, 100).await, "TEST_STARTUP"), 0);
+        shared.lock().await.link.send_replace(ClipLink::Up);
+        pump().await;
+        let m = step_secs(&mut out_rx, 900).await;
+        assert_eq!(startup_count(&m, "TEST_STARTUP"), 0, "cooldown interrupted by self-reconnect to Up");
+        sup.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_cancels_round_immediately_on_up_and_stops_on_cancel_or_dead() {
+        // Case A: initial handshake in flight -> phone connects 8904 on its own -> round aborted.
+        let (control, mut out_rx, _in_tx, _shadow_tx) = ControlHandle::test_control();
+        let shared = make_shared(Some(control.clone()));
+        let (_dead_tx, dead_rx) = watch::channel(None);
+        shared.lock().await.link.send_replace(ClipLink::Pending);
+        let sup = spawn_clipboard_supervisor(control, shared.clone(), "TEST_STARTUP".into(), dead_rx);
+        pump().await;
+        assert_eq!(startup_count(&drain_texts(&mut out_rx), "TEST_STARTUP"), 1);
+        advance(Duration::from_secs(1)).await;
+        shared.lock().await.link.send_replace(ClipLink::Up);
+        pump().await;
+        let m = step_secs(&mut out_rx, 60).await;
+        assert_eq!(startup_count(&m, "TEST_STARTUP"), 0, "self-connect mid-handshake cancels pending resends");
+        assert!(drain_texts(&mut out_rx).is_empty());
+        sup.abort();
+
+        // Case B: cancel during 5s debounce -> no startup ever sent, task exits.
+        let (control2, mut out_rx2, _in_tx2, _s2) = ControlHandle::test_control();
+        let shared2 = make_shared(Some(control2.clone()));
+        let (_dead2, dead_rx2) = watch::channel(None);
+        shared2.lock().await.link.send_replace(ClipLink::Up);
+        let (cancel2_tx, cancel2_rx) = watch::channel(false);
+        shared2.lock().await.cancel = cancel2_rx;
+        let sup2 = spawn_clipboard_supervisor(control2, shared2.clone(), "TEST_STARTUP".into(), dead_rx2);
+        pump().await;
+        shared2.lock().await.link.send_replace(ClipLink::Down);
+        advance(Duration::from_secs(2)).await;
+        pump().await;
+        cancel2_tx.send_replace(true);
+        pump().await;
+        timeout(Duration::from_secs(1), sup2).await.expect("supervisor exits on cancel").unwrap();
+        assert!(drain_texts(&mut out_rx2).is_empty());
+
+        // Case C: control WS dead during initial startup wait -> supervisor exits promptly.
+        let (control3, mut out_rx3, _in_tx3, _s3) = ControlHandle::test_control();
+        let shared3 = make_shared(Some(control3.clone()));
+        let (dead3_tx, dead_rx3) = watch::channel(None);
+        shared3.lock().await.link.send_replace(ClipLink::Pending);
+        let sup3 = spawn_clipboard_supervisor(control3, shared3, "TEST_STARTUP".into(), dead_rx3);
+        pump().await;
+        assert_eq!(drain_texts(&mut out_rx3).len(), 1);
+        dead3_tx.send_replace(Some(DeadReason::Lost));
+        pump().await;
+        timeout(Duration::from_secs(1), sup3).await.expect("supervisor exits on dead WS").unwrap();
+        assert!(drain_texts(&mut out_rx3).is_empty());
+    }
+
+    #[test]
+    fn shadow_reply_parser_sanity() {
+        let s = shadow_reply_json("k1234567890123456789012345678901", "iv1234567890123", "dev1");
+        let parsed = clip::parse_shadow_reply(&s).unwrap();
+        assert_eq!(parsed.mobile_device_id, "dev1");
+        assert_eq!(parsed.key, "k1234567890123456789012345678901");
+    }
 }

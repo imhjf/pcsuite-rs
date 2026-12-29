@@ -22,3 +22,7 @@ serde_json.workspace = true
 tar.workspace = true
 # 互传 (EasyShare) zip 流解包：只要 store/deflate，纯 Rust（flate2+zlib-rs，无 C 依赖）。
 zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+socket2.workspace = true

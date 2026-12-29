@@ -336,6 +336,14 @@ extension PcSessionRef {
         try { let val = __swift_bridge__$PcSession$enable_clipboard(ptr, recv, send); if val != nil { throw RustString(ptr: val!) } else { return } }()
     }
 
+    public func disable_clipboard() {
+        __swift_bridge__$PcSession$disable_clipboard(ptr)
+    }
+
+    public func graceful_disconnect() {
+        __swift_bridge__$PcSession$graceful_disconnect(ptr)
+    }
+
     public func stop_clipboard() {
         __swift_bridge__$PcSession$stop_clipboard(ptr)
     }

@@ -128,14 +128,22 @@ mod ffi {
         // Enable clipboard sync (text + images), built-in macOS backend. Direction:
         // recv = apply the phone's clipboard to this Mac (phone→PC); send = push this
         // Mac's clipboard to the phone (PC→phone). Pass both true for bidirectional.
+        // Idempotent: same directions is a no-op; direction-only changes reuse the
+        // 8904 listener, live connection, PC key/iv and recovery supervisor.
         fn enable_clipboard(&self, recv: bool, send: bool) -> Result<(), String>;
-        // Gracefully disconnect before teardown: send the literal "close" on the
-        // control WS, exactly as the official app does (ws.send("close")). The phone
-        // runs its full PC-disconnect cleanup on it. REQUIRED for clean reconnects:
-        // without it a bare socket close leaves stale phone-side state and phone→PC
-        // clipboard sync silently dies on the next connect. Call on user-initiated
-        // disconnect, before releasing the session. Blocking but fast (~200ms flush);
-        // no-op if the link is already dead.
+        // Turn off clipboard sync ONLY (no "close" on the shared control WS). Stops
+        // and awaits all clipboard tasks so ports 8904/5679 are free on return, and
+        // sets clipboard link to "off". Idempotent; safe when already off.
+        fn disable_clipboard(&self);
+        // Gracefully end the WHOLE session before teardown: send the literal
+        // "close" on the control WS (official-app parity) and wait (bounded, up to
+        // ~800ms) for its socket-write receipt. REQUIRED on user-initiated
+        // disconnect so phone→PC clipboard works on the next connect. No-op/fast
+        // if the link is already dead. Never call this merely to toggle clipboard.
+        fn graceful_disconnect(&self);
+        // Deprecated alias for graceful_disconnect() (whole-session "close");
+        // kept for older callers. To disable the clipboard feature, call
+        // disable_clipboard() instead.
         fn stop_clipboard(&self);
         // Arm SMS verify-code relay; then poll next_verify_code().
         fn enable_verify(&self);
@@ -594,10 +602,13 @@ pub struct PcSession {
     // Cached phone mobileDeviceId for /base-info; resolved lazily without re-sending
     // a SHADOW startup when one is already on the wire (see resolve_device_id).
     device_id_cache: std::sync::Mutex<String>,
-    // True once clipboard is enabled. While set, resolve_device_id() must NOT send its
-    // own SHADOW startup (it would rotate the clipboard keys mid-handshake and break
-    // phone→PC sync) — it waits for the clipboard handshake's retained reply instead.
+    // True once clipboard is enabled (mirrors the core runtime state; written under
+    // the session lock). resolve_device_id() checks the runtime state under the
+    // session lock directly rather than reading this outside the lock.
     clipboard_active: std::sync::atomic::AtomicBool,
+    // USB adb reverse/forward mappings for clipboard were installed once for this
+    // session; never removed on disable so other features' mappings stay intact.
+    clip_adb_ready: std::sync::atomic::AtomicBool,
     // Phone connection-center requests (its function buttons: 「投屏」 …) arrive as text
     // on the shared control WS. Subscribed lazily on first poll; a broadcast receiver
     // only sees messages sent after it subscribes, which is fine — the phone sends these
@@ -884,15 +895,6 @@ impl PcSession {
     }
 
     fn enable_clipboard(&self, recv: bool, send: bool) -> Result<(), String> {
-        if let Some(adb) = self.usb_adb.clone() {
-            // USB: the phone reaches our relay/vdfs over adb reverse, and we reach
-            // the phone's vdfs over adb forward.
-            rt().block_on(async move {
-                pcsuite_core::adb::run_ok(&adb, &["reverse", "tcp:8904", "tcp:8904"]).await;
-                pcsuite_core::adb::run_ok(&adb, &["reverse", "tcp:5679", "tcp:5679"]).await;
-                pcsuite_core::adb::run_ok(&adb, &["forward", "tcp:10382", "tcp:5678"]).await;
-            });
-        }
         let cfg = ClipboardConfig {
             data_ip: self.data_ip.clone(),
             pc_ip: self.pc_ip.clone(),
@@ -906,24 +908,48 @@ impl PcSession {
             recv_from_phone: recv,
             send_to_phone: send,
         };
-        let r = rt().block_on(async {
-            let mut s = self.session.lock().await;
-            s.enable_clipboard(cfg, std::sync::Arc::new(MacClipboard)).await
-        })
-        .map_err(|e| format!("{e:#}"));
-        if r.is_ok() {
-            // From now on resolve_device_id() must reuse the clipboard handshake's
-            // SHADOW reply, never send a competing startup (it rotates the clip keys).
-            self.clipboard_active.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+        let r = rt()
+            .block_on(async {
+                let s = self.session.lock().await;
+                // USB: the phone reaches our relay/vdfs over adb reverse, and we reach
+                // the phone's vdfs over adb forward. Install once per session while
+                // holding the session lock so concurrent/repeat enable doesn't re-run
+                // or race port binding; keep mappings on disable (removed on Drop).
+                if !self.clip_adb_ready.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Some(adb) = self.usb_adb.clone() {
+                        pcsuite_core::adb::run_ok(&adb, &["reverse", "tcp:8904", "tcp:8904"]).await;
+                        pcsuite_core::adb::run_ok(&adb, &["reverse", "tcp:5679", "tcp:5679"]).await;
+                        pcsuite_core::adb::run_ok(&adb, &["forward", "tcp:10382", "tcp:5678"]).await;
+                    }
+                    self.clip_adb_ready.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                let res = s.enable_clipboard(cfg, std::sync::Arc::new(MacClipboard)).await;
+                if res.is_ok() {
+                    self.clipboard_active.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                res
+            })
+            .map_err(|e| format!("{e:#}"));
         r
     }
 
-    fn stop_clipboard(&self) {
+    fn disable_clipboard(&self) {
         rt().block_on(async {
             let s = self.session.lock().await;
-            s.shutdown_clipboard().await;
+            let _ = s.disable_clipboard().await;
+            self.clipboard_active.store(false, std::sync::atomic::Ordering::Relaxed);
         });
+    }
+
+    fn graceful_disconnect(&self) {
+        rt().block_on(async {
+            let s = self.session.lock().await;
+            s.graceful_disconnect().await;
+        });
+    }
+
+    fn stop_clipboard(&self) {
+        self.graceful_disconnect();
     }
 
     /// The account openId for the cowork clipboard `SHADOW_LIKE` handshake (the phone
@@ -1257,24 +1283,25 @@ impl PcSession {
                 return Ok(c.clone());
             }
         }
-        let clip_active = self.clipboard_active.load(std::sync::atomic::Ordering::Relaxed);
         let id = rt()
             .block_on(async {
-                // Fast path: the (clipboard) handshake already retained the phone's
-                // SHADOW reply.
-                {
+                // Read active-clipboard state *under* the session lock (never from a
+                // lock-outside atomic) so a concurrent enable/disable cannot slip a
+                // competing phone_info() startup between check and lock.
+                let clip_active = {
                     let s = self.session.lock().await;
                     if let Some(id) = s.known_device_id() {
                         return Ok::<String, anyhow::Error>(id);
                     }
-                }
-                // With clipboard active a startup is in flight; wait for its reply
-                // rather than sending our own (a second startup rotates the clipboard
-                // keys mid-handshake → phone→PC sync dies). Poll the retained reply
-                // for as long as the handshake keeps re-sending its startup (plus a
-                // second for the last answer to land), so a phone that only answers
-                // the second or third startup still yields the device id.
+                    s.has_active_clipboard().await
+                };
                 if clip_active {
+                    // With clipboard active a startup is in flight; wait for its reply
+                    // rather than sending our own (a second startup rotates the clipboard
+                    // keys mid-handshake → phone→PC sync dies). Poll the retained reply
+                    // for as long as the handshake keeps re-sending its startup (plus a
+                    // second for the last answer to land). If clipboard gets disabled
+                    // mid-wait, fall through to the self-ask path.
                     let window = pcsuite_core::clipboard::SHADOW_REPLY_WAIT
                         * (pcsuite_core::clipboard::SHADOW_STARTUP_RESENDS + 1)
                         + std::time::Duration::from_secs(1);
@@ -1285,15 +1312,19 @@ impl PcSession {
                         if let Some(id) = s.known_device_id() {
                             return Ok(id);
                         }
+                        if !s.has_active_clipboard().await {
+                            break;
+                        }
                     }
+                }
+                // Re-check under lock right before phone_info(): clipboard may have
+                // been enabled during the poll window.
+                let s = self.session.lock().await;
+                if s.has_active_clipboard().await {
                     anyhow::bail!(
-                        "device id unavailable: clipboard handshake produced no SHADOW reply within {}s, startup re-sent {} times (not sending a competing startup, which would rotate the clipboard keys)",
-                        window.as_secs(),
-                        pcsuite_core::clipboard::SHADOW_STARTUP_RESENDS
+                        "device id unavailable: active clipboard handshake produced no SHADOW reply yet (not sending a competing startup, which would rotate the clipboard keys)"
                     );
                 }
-                // No clipboard in flight (e.g. browse-only) → safe to ask ourselves.
-                let s = self.session.lock().await;
                 let identity = config::default_identity();
                 let p = s.phone_info(&self.pc_ip, &self.connect_type, &identity).await?;
                 Ok(p.mobile_device_id)
@@ -1434,6 +1465,7 @@ impl PcSession {
 
 impl Drop for PcSession {
     fn drop(&mut self) {
+        self.clipboard_active.store(false, std::sync::atomic::Ordering::Relaxed);
         // Remove the USB forwards we added; Session/Registration drop afterwards,
         // aborting all background tasks and stopping SSDP presence.
         if let Some(adb) = self.usb_adb.clone() {
@@ -2368,6 +2400,7 @@ fn pcsuite_connect_usb() -> Result<PcSession, String> {
         share_recv: std::sync::Mutex::new(None),
         device_id_cache: std::sync::Mutex::new(String::new()),
         clipboard_active: std::sync::atomic::AtomicBool::new(false),
+        clip_adb_ready: std::sync::atomic::AtomicBool::new(false),
         center_rx: tokio::sync::Mutex::new(None),
         center_stop: std::sync::atomic::AtomicBool::new(false),
         dead_rx: tokio::sync::Mutex::new(dead_rx),
@@ -2486,6 +2519,7 @@ fn build_wlan_session(
         share_recv: std::sync::Mutex::new(None),
         device_id_cache: std::sync::Mutex::new(String::new()),
         clipboard_active: std::sync::atomic::AtomicBool::new(false),
+        clip_adb_ready: std::sync::atomic::AtomicBool::new(false),
         center_rx: tokio::sync::Mutex::new(None),
         center_stop: std::sync::atomic::AtomicBool::new(false),
         dead_rx: tokio::sync::Mutex::new(dead_rx),

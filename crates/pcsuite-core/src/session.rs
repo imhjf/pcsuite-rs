@@ -4,12 +4,12 @@
 //! drains an outgoing text queue, answers pings/keepalive, and broadcasts every
 //! incoming text message to subscribed features.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -26,24 +26,43 @@ use crate::filetrans::FileTransConfig;
 use crate::screen::{AppDisplay, InputHandle};
 use crate::wsconn::{open_ws, Tls};
 
+/// One queued control-WS text message, optionally with a write-completion
+/// receipt so a graceful close can wait (bounded) until it hit the socket.
+#[derive(Debug)]
+pub(crate) struct Outbound {
+    pub(crate) text: String,
+    pub(crate) ack: Option<oneshot::Sender<()>>,
+}
+
 /// Handle to the shared control channel.
 #[derive(Clone)]
 pub struct ControlHandle {
-    out_tx: mpsc::Sender<String>,
+    out_tx: mpsc::Sender<Outbound>,
     in_tx: broadcast::Sender<String>,
-    /// Most recent phone `SHADOW_LIKE:` announcement (parseable, carrying
-    /// mobileDeviceInfo), retained so a feature that subscribes slightly late
-    /// (the phone announces its key very fast) doesn't miss it.
-    last_shadow: Arc<Mutex<Option<String>>>,
+    /// `(monotonic_seq, latest_reply)` for phone `SHADOW_LIKE:` announcements
+    /// carrying `mobileDeviceInfo`. The sequence increments on every genuine
+    /// phone reply, letting recovery distinguish this round's fresh reply from
+    /// a stale cached `last_shadow`.
+    shadow: watch::Sender<(u64, Option<String>)>,
 }
 
 impl ControlHandle {
     /// Queue a text message to send on the control WS.
     pub async fn send(&self, msg: impl Into<String>) -> Result<()> {
         self.out_tx
-            .send(msg.into())
+            .send(Outbound { text: msg.into(), ack: None })
             .await
             .map_err(|_| anyhow::anyhow!("control channel closed"))
+    }
+    /// Queue a text message and get a receiver notified once `control_task` has
+    /// written it to the WS socket.
+    pub(crate) async fn send_acked(&self, msg: impl Into<String>) -> Result<oneshot::Receiver<()>> {
+        let (tx, rx) = oneshot::channel();
+        self.out_tx
+            .send(Outbound { text: msg.into(), ack: Some(tx) })
+            .await
+            .map_err(|_| anyhow::anyhow!("control channel closed"))?;
+        Ok(rx)
     }
     /// Subscribe to incoming control-WS text messages.
     pub fn subscribe(&self) -> broadcast::Receiver<String> {
@@ -51,8 +70,97 @@ impl ControlHandle {
     }
     /// The most recent retained phone `SHADOW_LIKE:` announcement, if any.
     pub fn last_shadow(&self) -> Option<String> {
-        self.last_shadow.lock().ok().and_then(|g| g.clone())
+        self.shadow.borrow().1.clone()
     }
+    /// Watch receiver of `(seq, latest_valid_shadow_reply)`.
+    pub fn shadow_seq_watch(&self) -> watch::Receiver<(u64, Option<String>)> {
+        self.shadow.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_control() -> (
+        Self,
+        mpsc::Receiver<Outbound>,
+        broadcast::Sender<String>,
+        watch::Sender<(u64, Option<String>)>,
+    ) {
+        let (out_tx, out_rx) = mpsc::channel(64);
+        let (in_tx, _) = broadcast::channel(128);
+        let (shadow, _) = watch::channel((0, None));
+        (
+            Self { out_tx, in_tx: in_tx.clone(), shadow: shadow.clone() },
+            out_rx,
+            in_tx,
+            shadow,
+        )
+    }
+}
+
+/// Runtime-owned state for one active clipboard arming. Lives outside
+/// `Session::tasks` so disabling clipboard never touches shared-session tasks,
+/// and 8904 / recovery / direction tasks are all torn down and awaited together.
+struct ClipboardRuntime {
+    shared: clipboard::SharedRef,
+    startup_msg: String,
+    cancel_tx: watch::Sender<bool>,
+    server_task: JoinHandle<()>,
+    supervisor_task: JoinHandle<()>,
+    dir_tasks: Vec<JoinHandle<()>>,
+    recv: bool,
+    send: bool,
+}
+
+impl ClipboardRuntime {
+    fn cancel_and_abort(&self) {
+        self.cancel_tx.send_replace(true);
+        self.server_task.abort();
+        self.supervisor_task.abort();
+        for t in &self.dir_tasks {
+            t.abort();
+        }
+    }
+
+    async fn stop(self) {
+        self.cancel_and_abort();
+        let _ = self.server_task.await;
+        let _ = self.supervisor_task.await;
+        for t in self.dir_tasks {
+            let _ = t.await;
+        }
+        self.shared.lock().await.outgoing = None;
+    }
+}
+
+async fn start_clip_direction_tasks(
+    cfg: &ClipboardConfig,
+    shared: &clipboard::SharedRef,
+    backend: &Arc<dyn ClipboardBackend>,
+    control: &ControlHandle,
+) -> Vec<JoinHandle<()>> {
+    let mut tasks = Vec::new();
+    let (pc_key, pc_iv) = {
+        let sh = shared.lock().await;
+        (sh.pc_key.clone(), sh.pc_iv.clone())
+    };
+    if cfg.send_to_phone {
+        match clipboard::start_vdfs_server(&cfg.bind_addr, &pc_key, &pc_iv).await {
+            Ok(t) => tasks.push(t),
+            Err(e) => tracing::warn!(err = %e, "vdfs 5679 server unavailable (PC→phone images off)"),
+        }
+        tasks.push(clipboard::spawn_watcher(
+            shared.clone(),
+            backend.clone(),
+            cfg.device_name.clone(),
+        ));
+    }
+    if cfg.recv_from_phone {
+        tasks.push(clipboard::spawn_control_listener(
+            control.clone(),
+            shared.clone(),
+            backend.clone(),
+        ));
+    }
+    tasks
 }
 
 /// A connected control session. Enable features; they share the one control WS.
@@ -72,6 +180,7 @@ pub struct Session {
     /// [`Session::enable_clipboard`]. Outlives any one clipboard arming, so a
     /// watcher subscribed at connect sees every change.
     clip_link: watch::Sender<ClipLink>,
+    clipboard: tokio::sync::Mutex<Option<ClipboardRuntime>>,
 }
 
 /// How a session ended. The app treats the two very differently: a link that
@@ -89,6 +198,12 @@ pub enum DeadReason {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.clip_link.send_replace(ClipLink::Off);
+        if let Ok(mut slot) = self.clipboard.try_lock() {
+            if let Some(rt) = slot.take() {
+                rt.cancel_and_abort();
+            }
+        }
         for t in &self.tasks {
             t.abort();
         }
@@ -174,20 +289,20 @@ impl Session {
             .await
             .context("control WS")?;
         tracing::info!("control WS 101 (shared session)");
-        let (out_tx, out_rx) = mpsc::channel::<String>(64);
+        let (out_tx, out_rx) = mpsc::channel::<Outbound>(64);
         let (in_tx, _) = broadcast::channel::<String>(128);
-        let last_shadow = Arc::new(Mutex::new(None));
+        let (shadow, _) = watch::channel((0, None));
         let control = ControlHandle {
             out_tx,
             in_tx: in_tx.clone(),
-            last_shadow: last_shadow.clone(),
+            shadow: shadow.clone(),
         };
         let (dead_tx, dead_rx) = watch::channel(None);
         let task = tokio::spawn(control_task(
             ws,
             out_rx,
             in_tx,
-            last_shadow,
+            shadow,
             dead_tx,
             data_ip.to_string(),
         ));
@@ -198,6 +313,7 @@ impl Session {
             tasks: vec![task],
             dead_rx,
             clip_link: watch::channel(ClipLink::Off).0,
+            clipboard: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -221,19 +337,25 @@ impl Session {
         self.control.clone()
     }
 
-    /// Gracefully disconnect: send the literal text `"close"` on the control WS before
-    /// this session is dropped, exactly as the official desktop app does on a
-    /// user-initiated disconnect (`WebSocketManager.sendCloseMessgaeToServer` →
-    /// `ws.send("close")`). The phone's `WebSocketController` runs its full
-    /// PC-disconnect cleanup on it (EventBus event 3 → de-registers the clipboard/vdfs
-    /// peer). Without it, a bare socket close leaves stale phone-side state and
-    /// phone→PC clipboard sync silently dies on the *next* connect. Best-effort; safe
-    /// if the link is already dead. Call before dropping the session, then pause
-    /// briefly so the control-WS owner task flushes it ahead of teardown.
-    pub async fn shutdown_clipboard(&self) {
-        let _ = self.control.send("close").await;
+    /// Gracefully end the whole session: send the literal text `"close"` on the
+    /// shared control WS before this session is dropped, exactly as the official
+    /// desktop app does on a user-initiated disconnect (`ws.send("close")`). The
+    /// phone runs its full PC-disconnect cleanup on it. Bounded: waits up to 800 ms
+    /// for `control_task`'s socket-write completion receipt (falls back to just
+    /// returning on timeout / closed link), so teardown never hangs on a dead link.
+    /// Does NOT disable clipboard by itself — disabling the feature uses
+    /// [`Session::disable_clipboard`] (which never sends `"close"`).
+    pub async fn graceful_disconnect(&self) {
+        if let Ok(ack_rx) = self.control.send_acked("close").await {
+            let _ = timeout(Duration::from_millis(800), ack_rx).await;
+        }
         tracing::info!("[control] sent \"close\" (graceful disconnect, official-app parity)");
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    /// Backwards-compatible alias for [`Session::graceful_disconnect`] (whole-
+    /// session `"close"`). Prefer `disable_clipboard` for turning the feature off.
+    pub async fn shutdown_clipboard(&self) {
+        self.graceful_disconnect().await;
     }
 
     /// The phone's `mobileDeviceId` if it has already been learned from a retained
@@ -352,12 +474,40 @@ impl Session {
     }
 
     /// Enable text clipboard sync (8904 relay + SHADOW_LIKE over the shared WS).
+    /// Idempotent: re-enabling with the same `recv`/`send` is a no-op; changing
+    /// only the directions reuses the 8904 listener, live connection, PC key/iv
+    /// and single recovery supervisor (no new `startup` is sent).
     pub async fn enable_clipboard(
-        &mut self,
+        &self,
         cfg: ClipboardConfig,
         backend: Arc<dyn ClipboardBackend>,
     ) -> Result<()> {
+        let mut slot = self.clipboard.lock().await;
+        if let Some(rt) = slot.as_mut() {
+            if rt.recv == cfg.recv_from_phone && rt.send == cfg.send_to_phone {
+                return Ok(());
+            }
+            for t in rt.dir_tasks.drain(..) {
+                t.abort();
+                let _ = t.await;
+            }
+            {
+                let mut sh = rt.shared.lock().await;
+                sh.apply_incoming = cfg.recv_from_phone;
+            }
+            rt.dir_tasks = start_clip_direction_tasks(&cfg, &rt.shared, &backend, &self.control).await;
+            rt.recv = cfg.recv_from_phone;
+            rt.send = cfg.send_to_phone;
+            tracing::info!(recv = rt.recv, send = rt.send, startup_len = rt.startup_msg.len(), "clipboard direction updated");
+            return Ok(());
+        }
+
         let (pc_key, pc_iv) = clipboard::rand_clip_keys();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let listener = TcpListener::bind(format!("{}:8904", cfg.bind_addr))
+            .await
+            .with_context(|| format!("bind {}:8904", cfg.bind_addr))?;
+        tracing::info!(bind = %cfg.bind_addr, "8904 relay listening");
         let shared = clipboard::new_shared(
             pc_key.clone(),
             pc_iv.clone(),
@@ -366,36 +516,8 @@ impl Session {
             cfg.recv_from_phone,
             self.clip_link.clone(),
             Some(self.control.clone()),
+            cancel_rx,
         );
-        let listener = TcpListener::bind(format!("{}:8904", cfg.bind_addr))
-            .await
-            .with_context(|| format!("bind {}:8904", cfg.bind_addr))?;
-        tracing::info!(bind = %cfg.bind_addr, "8904 relay listening");
-        self.clip_link.send_replace(ClipLink::Pending);
-        self.tasks
-            .push(clipboard::spawn_8904_server(listener, shared.clone(), backend.clone()));
-
-        // 5679 vdfs server (phone fetches PC images here; PC→phone paste) — only
-        // needed when we push to the phone.
-        if cfg.send_to_phone {
-            match clipboard::start_vdfs_server(&cfg.bind_addr, &pc_key, &pc_iv).await {
-                Ok(task) => self.tasks.push(task),
-                Err(e) => tracing::warn!(err = %e, "vdfs 5679 server unavailable (PC→phone images off)"),
-            }
-        }
-        // Phone→PC text that rides the control WS instead of 8904.
-        if cfg.recv_from_phone {
-            self.tasks.push(clipboard::spawn_control_listener(
-                self.control.clone(),
-                shared.clone(),
-                backend.clone(),
-            ));
-        }
-        // OS-clipboard watcher (PC→phone) — only when that direction is enabled.
-        if cfg.send_to_phone {
-            self.tasks
-                .push(clipboard::spawn_watcher(shared.clone(), backend, cfg.device_name.clone()));
-        }
 
         let pc_id = config::clip_pc_id();
         let pcinfo = PcInfo {
@@ -408,11 +530,50 @@ impl Session {
             account_name: config::CLIP_NICK,
             connect_type: &cfg.connect_type,
         };
-        let startup = clip::shadow_startup(&pcinfo, 8904, 5679);
-        let control = self.control.clone();
-        self.tasks
-            .push(tokio::spawn(clipboard::clip_handshake(control, shared, startup)));
+        let startup_msg = clip::shadow_startup(&pcinfo, 8904, 5679);
+
+        self.clip_link.send_replace(ClipLink::Pending);
+        let server_task = clipboard::spawn_8904_server(listener, shared.clone(), backend.clone());
+        let supervisor_task = clipboard::spawn_clipboard_supervisor(
+            self.control.clone(),
+            shared.clone(),
+            startup_msg.clone(),
+            self.dead_rx.clone(),
+        );
+        let dir_tasks = start_clip_direction_tasks(&cfg, &shared, &backend, &self.control).await;
+
+        *slot = Some(ClipboardRuntime {
+            shared,
+            startup_msg,
+            cancel_tx,
+            server_task,
+            supervisor_task,
+            dir_tasks,
+            recv: cfg.recv_from_phone,
+            send: cfg.send_to_phone,
+        });
         Ok(())
+    }
+
+    /// Disable clipboard sync ONLY: stops the 8904 server, recovery coordinator
+    /// and direction tasks, awaits all of them so ports 8904/5679 are free on
+    /// return, clears the relay route and publishes `ClipLink::Off`. Never sends
+    /// `"close"` on the shared control WS, so the session itself stays alive.
+    /// Idempotent — calling when disabled returns `Ok(())`.
+    pub async fn disable_clipboard(&self) -> Result<()> {
+        let mut slot = self.clipboard.lock().await;
+        if let Some(rt) = slot.take() {
+            rt.stop().await;
+        }
+        self.clip_link.send_replace(ClipLink::Off);
+        Ok(())
+    }
+
+    /// Whether a clipboard runtime is currently active. Read under the session
+    /// lock (callers holding `self.session` mutex) to avoid lock-outside atomic
+    /// races with `enable_clipboard` / `disable_clipboard`.
+    pub async fn has_active_clipboard(&self) -> bool {
+        self.clipboard.lock().await.is_some()
     }
 
     /// Enable screen mirroring; returns a [`ScreenStream`] of raw HEVC frames.
@@ -638,9 +799,9 @@ fn spawn_silence_probe(host: String) -> JoinHandle<std::result::Result<(), Strin
 /// which the FFI watcher ignores via its own stop flag.)
 async fn control_task(
     mut ws: WsClient<Tls>,
-    mut out_rx: mpsc::Receiver<String>,
+    mut out_rx: mpsc::Receiver<Outbound>,
     in_tx: broadcast::Sender<String>,
-    last_shadow: Arc<Mutex<Option<String>>>,
+    shadow: watch::Sender<(u64, Option<String>)>,
     dead_tx: watch::Sender<Option<DeadReason>>,
     probe_host: String,
 ) {
@@ -654,7 +815,7 @@ async fn control_task(
     let mut quiet_since = Instant::now();
     let mut probe: Option<(Instant, JoinHandle<std::result::Result<(), String>>)> = None;
     // The phone announces a deliberate disconnect the same way we do (see
-    // `shutdown_clipboard`): a `"close"` text, then the socket goes. Remember it
+    // `graceful_disconnect`): a `"close"` text, then the socket goes. Remember it
     // so the exit that follows is attributed to the phone, not the network.
     let mut peer_said_close = false;
     let mut last_text = String::new();
@@ -679,9 +840,10 @@ async fn control_task(
                 // e.g. an echo of our own startup/ready — would overwrite the good
                 // reply and starve known_device_id() hours later.
                 if t.starts_with("SHADOW_LIKE:") && clip::parse_shadow_reply(&t).is_some() {
-                    if let Ok(mut g) = last_shadow.lock() {
-                        *g = Some(t.clone());
-                    }
+                    shadow.send_modify(|(seq, cur)| {
+                        *seq = seq.saturating_add(1);
+                        *cur = Some(t.clone());
+                    });
                 }
                 // File-transfer debugging: surface any file-share related frame
                 // verbatim (matched or not) so a phone-initiated「快传」that our
@@ -723,10 +885,13 @@ async fn control_task(
         }
         loop {
             match out_rx.try_recv() {
-                Ok(msg) => {
-                    if let Err(e) = ws.send_text(&msg).await {
+                Ok(item) => {
+                    if let Err(e) = ws.send_text(&item.text).await {
                         why = format!("send failed: {e} ({:?})", e.kind());
                         break 'run DeadReason::Lost;
+                    }
+                    if let Some(ack) = item.ack {
+                        let _ = ack.send(());
                     }
                 }
                 Err(_) => break,
@@ -793,5 +958,174 @@ mod tests {
         // Older phones don't send it; nothing to warn about.
         assert_eq!(enp_ver(r#"{"code":"0000","data":{"version":"6.0.0.11"}}"#), None);
         assert_eq!(enp_ver("not json"), None);
+    }
+
+    use crate::clipboard::testutil::TestBackend;
+    use std::sync::Arc;
+    use tokio::time::timeout;
+
+    static PORT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn test_session() -> (Session, mpsc::Receiver<Outbound>, watch::Sender<Option<DeadReason>>) {
+        let (control, out_rx, _in_tx, _shadow_tx) = ControlHandle::test_control();
+        let (dead_tx, dead_rx) = watch::channel(None);
+        let s = Session {
+            control,
+            data_ip: "127.0.0.1".into(),
+            token: "tok".into(),
+            tasks: Vec::new(),
+            dead_rx,
+            clip_link: watch::channel(ClipLink::Off).0,
+            clipboard: tokio::sync::Mutex::new(None),
+        };
+        (s, out_rx, dead_tx)
+    }
+
+    fn clip_cfg(recv: bool, send: bool) -> ClipboardConfig {
+        ClipboardConfig {
+            data_ip: "127.0.0.1".into(),
+            pc_ip: "127.0.0.1".into(),
+            bind_addr: "127.0.0.1".into(),
+            token: "tok".into(),
+            open_id: "open-id".into(),
+            device_name: "TestMac".into(),
+            connect_type: "WLAN".into(),
+            vdfs_fetch_host: "127.0.0.1".into(),
+            vdfs_fetch_port: 10382,
+            recv_from_phone: recv,
+            send_to_phone: send,
+        }
+    }
+
+    fn drain(out_rx: &mut mpsc::Receiver<Outbound>) -> Vec<String> {
+        let mut v = Vec::new();
+        while let Ok(item) = out_rx.try_recv() {
+            v.push(item.text);
+        }
+        v
+    }
+
+    #[tokio::test]
+    async fn clipboard_enable_disable_idempotent_direction_and_ports() {
+        let _port_guard = PORT_LOCK.lock().await;
+        let (s, mut out_rx, _dead_tx) = test_session();
+        let backend_dyn: Arc<dyn ClipboardBackend> = TestBackend::with_text("seed");
+
+        // Not enabled yet -> 8904 bindable, link Off.
+        assert_eq!(*s.clip_link.borrow(), ClipLink::Off);
+        assert!(!s.has_active_clipboard().await);
+        drop(TcpListener::bind("127.0.0.1:8904").await.unwrap());
+
+        // Initial enable binds 8904 and starts handshake.
+        s.enable_clipboard(clip_cfg(true, true), backend_dyn.clone()).await.unwrap();
+        assert!(s.has_active_clipboard().await);
+        assert_ne!(*s.clip_link.borrow(), ClipLink::Off);
+        assert!(TcpListener::bind("127.0.0.1:8904").await.is_err(), "8904 must be bound while enabled");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let first_msgs = drain(&mut out_rx);
+        assert!(first_msgs.iter().any(|m| m.starts_with("SHADOW_LIKE:") && m != "close"));
+        assert!(!first_msgs.iter().any(|m| m == "close"));
+
+        // Repeat enable with same directions -> no-op (no new startup, no new tasks).
+        s.enable_clipboard(clip_cfg(true, true), backend_dyn.clone()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(drain(&mut out_rx).is_empty(), "idempotent enable must not resend startup");
+        assert!(s.tasks.is_empty(), "clipboard tasks must live in ClipboardRuntime, not self.tasks");
+
+        // Direction-only change: send off -> 5679 released, 8904 kept, no startup resend.
+        s.enable_clipboard(clip_cfg(true, false), backend_dyn.clone()).await.unwrap();
+        assert!(TcpListener::bind("127.0.0.1:8904").await.is_err(), "8904 listener reused across direction switch");
+        drop(TcpListener::bind("127.0.0.1:5679").await.unwrap());
+        assert!(s.clipboard.lock().await.as_ref().unwrap().shared.lock().await.apply_incoming);
+
+        // Direction change: recv off, send on -> apply_incoming=false, 5679 back.
+        s.enable_clipboard(clip_cfg(false, true), backend_dyn.clone()).await.unwrap();
+        assert!(!s.clipboard.lock().await.as_ref().unwrap().shared.lock().await.apply_incoming);
+        assert!(TcpListener::bind("127.0.0.1:5679").await.is_err(), "5679 rebound when send_to_phone=true");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let dir_msgs = drain(&mut out_rx);
+        assert!(!dir_msgs.iter().any(|m| m.starts_with("SHADOW_LIKE:")), "direction switch must not send startup/ready");
+        assert!(!dir_msgs.iter().any(|m| m == "close"));
+
+        // Disable -> awaits tasks, releases ports immediately, Off, never sends "close".
+        s.disable_clipboard().await.unwrap();
+        assert!(!s.has_active_clipboard().await);
+        assert_eq!(*s.clip_link.borrow(), ClipLink::Off);
+        drop(TcpListener::bind("127.0.0.1:8904").await.unwrap());
+        drop(TcpListener::bind("127.0.0.1:5679").await.unwrap());
+        assert!(!drain(&mut out_rx).iter().any(|m| m == "close"), "disable_clipboard must never send close");
+
+        // Repeat disable is idempotent; repeated enable/disable cycles leak nothing.
+        s.disable_clipboard().await.unwrap();
+        assert_eq!(*s.clip_link.borrow(), ClipLink::Off);
+        for i in 0..4 {
+            s.enable_clipboard(clip_cfg(i % 2 == 0, i % 2 == 1), backend_dyn.clone()).await.unwrap();
+            assert!(s.has_active_clipboard().await);
+            s.disable_clipboard().await.unwrap();
+            assert!(!s.has_active_clipboard().await);
+            assert_eq!(*s.clip_link.borrow(), ClipLink::Off);
+            drop(TcpListener::bind("127.0.0.1:8904").await.unwrap());
+            drain(&mut out_rx);
+        }
+        assert!(s.tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_drop_aborts_clipboard_runtime_and_sets_off() {
+        let _port_guard = PORT_LOCK.lock().await;
+        let (s, _out_rx, _dead_tx) = test_session();
+        let mut link_rx = s.clip_link.subscribe();
+        let backend: Arc<dyn ClipboardBackend> = TestBackend::with_text("seed");
+        s.enable_clipboard(clip_cfg(true, true), backend).await.unwrap();
+        drop(s);
+        assert_eq!(*link_rx.borrow_and_update(), ClipLink::Off, "Session::drop publishes Off");
+
+        // Aborted listener task drops socket asynchronously -> becomes bindable promptly.
+        let mut rebound = false;
+        for _ in 0..50 {
+            if let Ok(l) = TcpListener::bind("127.0.0.1:8904").await {
+                drop(l);
+                rebound = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(rebound, "8904 released after Session drop");
+    }
+
+    #[tokio::test]
+    async fn graceful_disconnect_sends_close_with_bounded_wait() {
+        // 1. Healthy writer: ack receipt resolves immediately without fixed 800ms sleep.
+        let (s, mut out_rx, _dead_tx) = test_session();
+        let writer = tokio::spawn(async move {
+            while let Some(item) = out_rx.recv().await {
+                if item.text == "close" {
+                    if let Some(ack) = item.ack {
+                        let _ = ack.send(());
+                    }
+                    return true;
+                }
+            }
+            false
+        });
+        let started = tokio::time::Instant::now();
+        timeout(Duration::from_millis(500), s.graceful_disconnect()).await.unwrap();
+        assert!(timeout(Duration::from_millis(500), writer).await.unwrap().unwrap());
+        assert!(started.elapsed() < Duration::from_millis(450), "ack path should not wait full timeout");
+
+        // 2. Stalled writer (out_rx never drained): bounded by ~800ms, never hangs.
+        let (s2, _out_rx2, _dead_tx2) = test_session();
+        let started2 = tokio::time::Instant::now();
+        s2.graceful_disconnect().await;
+        let elapsed = started2.elapsed();
+        assert!(elapsed >= Duration::from_millis(750), "must give writer time to flush, got {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(1600), "must be bounded around 800ms, got {elapsed:?}");
+
+        // 3. Closed control channel: returns immediately.
+        let (s3, out_rx3, _dead_tx3) = test_session();
+        drop(out_rx3);
+        let started3 = tokio::time::Instant::now();
+        s3.graceful_disconnect().await;
+        assert!(started3.elapsed() < Duration::from_millis(100));
     }
 }

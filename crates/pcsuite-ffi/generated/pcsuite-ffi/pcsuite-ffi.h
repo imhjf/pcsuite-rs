@@ -103,6 +103,8 @@ bool __swift_bridge__$PcAppWindow$key_meta(void* self, int64_t keycode, int64_t 
 struct __private__ResultPtrAndPtr __swift_bridge__$PcSession$start_screen(void* self, int64_t max_size, int64_t bit_rate, int64_t frame_rate, bool audio);
 struct __private__ResultPtrAndPtr __swift_bridge__$PcSession$open_app_window(void* self, void* package, void* win_id, int64_t width, int64_t height);
 void* __swift_bridge__$PcSession$enable_clipboard(void* self, bool recv, bool send);
+void __swift_bridge__$PcSession$disable_clipboard(void* self);
+void __swift_bridge__$PcSession$graceful_disconnect(void* self);
 void __swift_bridge__$PcSession$stop_clipboard(void* self);
 void __swift_bridge__$PcSession$enable_verify(void* self);
 void* __swift_bridge__$PcSession$next_verify_code(void* self);
