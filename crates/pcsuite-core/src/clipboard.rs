@@ -8,10 +8,10 @@
 //! the phone only needs `startup` then `ready`.
 //!
 //! Text also rides the control WS as plain `CLIPBOARD_TEXT:` messages, the
-//! official desktop's fallback for a phone that never connects to 8904 (it
-//! happens, and then lasts until the phone's vdfs restarts). PC → phone uses it
-//! only while 8904 is down; phone → PC listens to both paths all the time.
-//! Images need 8904.
+//! official desktop's way round a phone that never connects to 8904 (and a path
+//! the phone reliably consumes for PC → phone text). PC → phone short text uses
+//! the control WS first and falls back to 8904 when WS enqueue fails or the text
+//! is too long; phone → PC listens to both paths all the time. Images need 8904.
 //!
 //! The OS clipboard is reached through the [`ClipboardBackend`] trait so the core
 //! stays OS-agnostic (the frontend/CLI provides the backend).
@@ -848,47 +848,49 @@ async fn watcher(shared: SharedRef, backend: Arc<dyn ClipboardBackend>, device_n
             };
 
             let mut sent = false;
-            if let Some((tx, frame)) = relay {
-                // `Ok` = enqueued (delivery unknown; never blindly re-send over WS).
-                // `Err` = explicitly NOT enqueued (channel closed; message returned
-                // unsent), so falling back to the control WS cannot duplicate it.
-                match tx.send(frame).await {
-                    Ok(()) => {
-                        let mut sh = shared.lock().await;
-                        sh.last_text = Some(cur.clone());
-                        sh.mark(&cur);
-                        sent = true;
-                        tracing::info!(text = %preview(&cur), "[PC→phone] clipboard text");
-                    }
-                    Err(_) => {
-                        // Drop the dead sender only if it is still the current one.
-                        let mut sh = shared.lock().await;
-                        if sh.outgoing.as_ref().is_some_and(|cur_tx| cur_tx.same_channel(&tx)) {
-                            sh.outgoing = None;
+            // `CLIPBOARD_TEXT:` over the control WS is bidirectional on the phone
+            // and the path we can confirm it consumes; 8904 byteC=2 text frames can
+            // be dropped by the phone even while its 8904 socket stays ESTABLISHED.
+            if let Some((control, msg)) = control_msg {
+                if matches!(timeout(Duration::from_secs(2), control.send(msg)).await, Ok(Ok(()))) {
+                    let mut sh = shared.lock().await;
+                    sh.last_text = Some(cur.clone());
+                    sh.mark(&cur);
+                    sent = true;
+                    tracing::info!(text = %preview(&cur), "[PC→phone] clipboard text (control link)");
+                }
+            }
+            if !sent {
+                if let Some((tx, frame)) = relay {
+                    match tx.send(frame).await {
+                        Ok(()) => {
+                            let mut sh = shared.lock().await;
+                            sh.last_text = Some(cur.clone());
+                            sh.mark(&cur);
+                            sent = true;
+                            tracing::info!(text = %preview(&cur), "[PC→phone] clipboard text (8904)");
+                        }
+                        Err(_) => {
+                            // Drop the dead sender only if it is still the current one.
+                            let mut sh = shared.lock().await;
+                            if sh.outgoing.as_ref().is_some_and(|cur_tx| cur_tx.same_channel(&tx)) {
+                                sh.outgoing = None;
+                            }
                         }
                     }
                 }
             }
-            if !sent {
-                if let Some((control, msg)) = control_msg {
-                    if control.send(msg).await.is_ok() {
-                        let mut sh = shared.lock().await;
-                        sh.last_text = Some(cur.clone());
-                        sh.mark(&cur);
-                        tracing::info!(text = %preview(&cur), "[PC→phone] clipboard text (control link)");
-                    }
-                } else if !ws_fits {
-                    if relay_available {
-                        tracing::warn!(
-                            bytes = cur.len(),
-                            "[PC→phone] clipboard text could not use 8904 and is too long for the control link — not sent"
-                        );
-                    } else {
-                        tracing::warn!(
-                            bytes = cur.len(),
-                            "[PC→phone] clipboard text too long for the control link and 8904 is down — not sent"
-                        );
-                    }
+            if !sent && !ws_fits {
+                if relay_available {
+                    tracing::warn!(
+                        bytes = cur.len(),
+                        "[PC→phone] clipboard text could not use 8904 and is too long for the control link — not sent"
+                    );
+                } else {
+                    tracing::warn!(
+                        bytes = cur.len(),
+                        "[PC→phone] clipboard text too long for the control link and 8904 is down — not sent"
+                    );
                 }
             }
             continue;
@@ -1689,40 +1691,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watcher_falls_back_to_control_ws_when_outgoing_closed() {
-        let (control, mut out_rx, _in_tx, _shadow_tx) = ControlHandle::test_control();
-        let shared = make_shared(Some(control));
-        let (dead_tx, _rx) = mpsc::channel::<Vec<u8>>(4);
-        drop(_rx);
-        shared.lock().await.outgoing = Some(dead_tx);
-
-        let backend = TestBackend::with_text("initial");
-        let wh = spawn_watcher(shared.clone(), backend.clone(), "Mac".into());
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        backend.set_local("fallback-text-1");
-
-        let mut got = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while got.iter().all(|m: &String| clip::control_clip_text_from(m) != Some("fallback-text-1")) {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), "watcher never fell back to control WS");
-            match timeout(remaining, out_rx.recv()).await {
-                Ok(Some(item)) => got.push(item.text),
-                _ => panic!("watcher fallback timed out"),
-            }
-        }
-        assert_eq!(got.iter().filter(|m| clip::control_clip_text_from(m) == Some("fallback-text-1")).count(), 1);
-
-        // Dedup state was updated after WS success -> no repeat pushes on later ticks.
-        let extra = timeout(Duration::from_millis(1500), out_rx.recv()).await;
-        assert!(extra.is_err(), "already-sent text must not be re-pushed (got {extra:?})");
-        assert!(shared.lock().await.outgoing.is_none(), "closed outgoing sender is dropped");
-        wh.abort();
-        let _ = wh.await;
-    }
-
-    #[tokio::test]
-    async fn watcher_uses_healthy_relay_without_ws_duplicate() {
+    async fn watcher_prefers_control_ws_over_healthy_relay() {
         let (control, mut out_rx, _in_tx, _shadow_tx) = ControlHandle::test_control();
         let shared = make_shared(Some(control));
         let (tx_ok, mut rx_ok) = mpsc::channel::<Vec<u8>>(16);
@@ -1731,13 +1700,81 @@ mod tests {
         let backend = TestBackend::with_text("initial");
         let wh = spawn_watcher(shared.clone(), backend.clone(), "Mac".into());
         tokio::time::sleep(Duration::from_millis(100)).await;
-        backend.set_local("via-8904-relay");
+        backend.set_local("short-text-over-ws");
+
+        let item = timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().expect("WS message");
+        assert_eq!(clip::control_clip_text_from(&item.text), Some("short-text-over-ws"));
+        assert_eq!(shared.lock().await.last_text.as_deref(), Some("short-text-over-ws"));
+        assert!(rx_ok.try_recv().is_err(), "short text on WS must not also go to 8904");
+
+        let extra = timeout(Duration::from_millis(1500), out_rx.recv()).await;
+        assert!(extra.is_err(), "already-sent text must not be re-pushed (got {extra:?})");
+        wh.abort();
+        let _ = wh.await;
+    }
+
+    #[tokio::test]
+    async fn watcher_falls_back_to_8904_when_control_ws_closed() {
+        let (control, out_rx, _in_tx, _shadow_tx) = ControlHandle::test_control();
+        drop(out_rx);
+        let shared = make_shared(Some(control));
+        let (tx_ok, mut rx_ok) = mpsc::channel::<Vec<u8>>(16);
+        shared.lock().await.outgoing = Some(tx_ok);
+
+        let backend = TestBackend::with_text("initial");
+        let wh = spawn_watcher(shared.clone(), backend.clone(), "Mac".into());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        backend.set_local("ws-closed-use-8904");
 
         let frame = timeout(Duration::from_secs(3), rx_ok.recv()).await.unwrap().expect("frame on 8904");
         assert!(!frame.is_empty());
-        assert_eq!(shared.lock().await.last_text.as_deref(), Some("via-8904-relay"));
+        assert_eq!(shared.lock().await.last_text.as_deref(), Some("ws-closed-use-8904"));
+        wh.abort();
+        let _ = wh.await;
+    }
+
+    #[tokio::test]
+    async fn watcher_drops_dead_outgoing_when_control_ws_closed_and_relay_fails() {
+        let (control, out_rx, _in_tx, _shadow_tx) = ControlHandle::test_control();
+        drop(out_rx);
+        let shared = make_shared(Some(control));
+        let (dead_tx, dead_rx) = mpsc::channel::<Vec<u8>>(4);
+        drop(dead_rx);
+        shared.lock().await.outgoing = Some(dead_tx);
+
+        let backend = TestBackend::with_text("initial");
+        let wh = spawn_watcher(shared.clone(), backend.clone(), "Mac".into());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        backend.set_local("both-paths-fail");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while shared.lock().await.outgoing.is_some() {
+            assert!(Instant::now() < deadline, "dead outgoing sender was not cleared");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(shared.lock().await.last_text.as_deref(), Some("initial"));
+        wh.abort();
+        let _ = wh.await;
+    }
+
+    #[tokio::test]
+    async fn watcher_uses_8904_for_oversized_text_without_ws_duplicate() {
+        let (control, mut out_rx, _in_tx, _shadow_tx) = ControlHandle::test_control();
+        let shared = make_shared(Some(control));
+        let (tx_ok, mut rx_ok) = mpsc::channel::<Vec<u8>>(16);
+        shared.lock().await.outgoing = Some(tx_ok);
+
+        let long_text = "x".repeat(clip::CONTROL_CLIP_MAX);
+        let backend = TestBackend::with_text("initial");
+        let wh = spawn_watcher(shared.clone(), backend.clone(), "Mac".into());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        backend.set_local(&long_text);
+
+        let frame = timeout(Duration::from_secs(3), rx_ok.recv()).await.unwrap().expect("frame on 8904");
+        assert!(!frame.is_empty());
+        assert_eq!(shared.lock().await.last_text.as_deref(), Some(long_text.as_str()));
         let ws = timeout(Duration::from_millis(1200), out_rx.recv()).await;
-        assert!(ws.is_err(), "enqueued on 8904 must not also be sent on WS (got {ws:?})");
+        assert!(ws.is_err(), "oversized text on 8904 must not also be sent on WS (got {ws:?})");
         wh.abort();
         let _ = wh.await;
     }
