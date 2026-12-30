@@ -767,10 +767,16 @@ async fn fetch_image_task(img: clip::ImageRef, shared: SharedRef, backend: Arc<d
     let cancel_check = cancel.clone();
     let shared_for_check = shared.clone();
     let set = tokio::task::spawn_blocking(move || {
-        if *cancel_check.borrow() || !shared_for_check.blocking_lock().apply_incoming {
+        // Hold the guard across set_image so a concurrent direction-disable
+        // (which locks shared to set apply_incoming=false) cannot complete and
+        // return while a stale write is still pending after the check.
+        let sh = shared_for_check.blocking_lock();
+        if *cancel_check.borrow() || !sh.apply_incoming {
             return Err(anyhow::anyhow!("clipboard receive disabled or cancelled"));
         }
-        b.set_image(&bytes, &mime)
+        let res = b.set_image(&bytes, &mime);
+        drop(sh);
+        res
     })
     .await;
     match set {
@@ -863,16 +869,31 @@ async fn watcher(shared: SharedRef, backend: Arc<dyn ClipboardBackend>, device_n
                 // `control.send` is enqueue-only: if `control_task`'s socket write then
                 // fails it drops the ack, which surfaces here as Err so we can still
                 // fall back to 8904 on this tick instead of losing the text.
-                let ws_written = match timeout(Duration::from_secs(2), control.send_acked(msg)).await {
-                    Ok(Ok(ack_rx)) => matches!(timeout(Duration::from_secs(2), ack_rx).await, Ok(Ok(()))),
-                    _ => false,
+                // Outcomes:
+                // - ack received       -> written to WS socket: mark sent, no 8904 copy.
+                // - ack sender dropped -> definite socket write failure/close: fall back to 8904 now.
+                // - ack timeout        -> UNKNOWN (still queued/in-flight): do NOT also send on 8904
+                //                         (could arrive later and duplicate or overwrite newer text);
+                //                         put a short dedup cooldown so we don't hammer WS every 700ms.
+                let ws_outcome = match timeout(Duration::from_secs(2), control.send_acked(msg)).await {
+                    Ok(Ok(ack_rx)) => match timeout(Duration::from_secs(2), ack_rx).await {
+                        Ok(Ok(())) => 0u8,       // written
+                        Ok(Err(_)) => 1u8,       // dropped ack -> definite failure
+                        Err(_) => 2u8,           // timeout -> unknown / still in flight
+                    },
+                    _ => 1u8, // channel closed -> definite failure
                 };
-                if ws_written {
+                if ws_outcome == 0 {
                     let mut sh = shared.lock().await;
                     sh.last_text = Some(cur.clone());
                     sh.mark(&cur);
                     sent = true;
                     tracing::info!(text = %preview(&cur), "[PC→phone] clipboard text (control link)");
+                } else if ws_outcome == 2 {
+                    let mut sh = shared.lock().await;
+                    sh.mark(&cur); // ECHO_WINDOW cooldown; retry on a later tick if still unsent
+                    sent = true;   // suppress immediate 8904 duplicate for this tick
+                    tracing::warn!(text = %preview(&cur), "clipboard: WS ack timed out (in flight?); deferring retry to avoid duplicate");
                 }
             }
             if !sent {
@@ -1551,9 +1572,15 @@ async fn apply_shadow(control: &ControlHandle, shared: &SharedRef, t: &str) -> b
         sh.phone_iv = Some(sess.iv);
         sh.phone_id = sess.mobile_device_id;
     }
-    let _ = timeout(Duration::from_secs(2), control.send(clip::shadow_ready())).await;
-    tracing::info!("clipboard: phone key received; sent SHADOW_LIKE ready");
-    true
+    // Only count handshake as ready when `ready` actually enqueued; otherwise the
+    // phone was never told to open 8904 and its absence is NOT a stale-vdfs signal.
+    if matches!(timeout(Duration::from_secs(2), control.send(clip::shadow_ready())).await, Ok(Ok(()))) {
+        tracing::info!("clipboard: phone key received; sent SHADOW_LIKE ready");
+        true
+    } else {
+        tracing::warn!("clipboard: phone key received but SHADOW_LIKE ready enqueue failed; will retry");
+        false
+    }
 }
 
 #[cfg(test)]
@@ -1991,11 +2018,19 @@ mod tests {
         let (_dead_tx_b, dead_rx_b) = watch::channel(None);
         shared_b.lock().await.link.send_replace(ClipLink::Pending);
         let sup_b = tokio::spawn(run_clipboard_supervisor(
-            control_b, shared_b, "TEST_STARTUP".into(), dead_rx_b, Some("127.0.0.1".into()), port_b,
+            control_b, shared_b.clone(), "TEST_STARTUP".into(), dead_rx_b, Some("127.0.0.1".into()), port_b,
         ));
-        let _ = step_secs(&mut out_rx_b, 10).await;
+        // Pump FIRST so spawned supervisor polls its timers before advancing the virtual clock.
         pump().await;
+        assert_eq!(startup_count(&drain_texts(&mut out_rx_b), "TEST_STARTUP"), 1, "initial startup must have fired");
+        let m1 = step_secs(&mut out_rx_b, 9).await; // round 1: 9s window -> 2 resends -> Failed
+        assert_eq!(startup_count(&m1, "TEST_STARTUP"), 2, "round 1 must resend twice over 9s");
+        assert_eq!(*shared_b.lock().await.link.borrow(), ClipLink::Down, "failed round must publish Down");
         assert!(frames_b.try_recv().is_err(), "no SHADOW reply must NOT trigger an 8903 reset frame");
+        // Cross 15s backoff so round 2 starts (proves supervisor reached backoff and is healthy).
+        let m2 = step_secs(&mut out_rx_b, 15).await;
+        assert_eq!(startup_count(&m2, "TEST_STARTUP"), 1, "round 2 must start after 15s backoff");
+        assert!(frames_b.try_recv().is_err(), "still no 8903 frame after repeated no-reply rounds");
         sup_b.abort();
     }
 
