@@ -346,9 +346,14 @@ impl Session {
     /// Does NOT disable clipboard by itself — disabling the feature uses
     /// [`Session::disable_clipboard`] (which never sends `"close"`).
     pub async fn graceful_disconnect(&self) {
-        if let Ok(ack_rx) = self.control.send_acked("close").await {
-            let _ = timeout(Duration::from_millis(800), ack_rx).await;
-        }
+        // Bound BOTH queueing (`send_acked`) and the write receipt so a full
+        // control queue can never stall Swift's serial teardown past 800 ms.
+        let _ = timeout(Duration::from_millis(800), async {
+            if let Ok(ack_rx) = self.control.send_acked("close").await {
+                let _ = ack_rx.await;
+            }
+        })
+        .await;
         tracing::info!("[control] sent \"close\" (graceful disconnect, official-app parity)");
     }
 

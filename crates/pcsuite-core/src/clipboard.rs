@@ -369,10 +369,15 @@ async fn handle_8904(stream: TcpStream, shared: SharedRef, backend: Arc<dyn Clip
     });
     let mut writer_guard = AbortOnDrop(writer);
 
-    let result = run_8904_conn(&mut rd, &mut writer_guard.0, &tx, &shared, &backend, &mut cancel).await;
+    let mut writer_reaped = false;
+    let result = run_8904_conn(&mut rd, &mut writer_guard.0, &tx, &shared, &backend, &mut cancel, &mut writer_reaped).await;
 
     writer_guard.0.abort();
-    let _ = (&mut writer_guard.0).await;
+    // Awaiting a completed JoinHandle twice panics on Tokio >= 1.5x; only await
+    // here if run_8904_conn did not already poll it to completion in select!.
+    if !writer_reaped {
+        let _ = (&mut writer_guard.0).await;
+    }
     drop(writer_guard);
 
     let (cleared_current, link, cancelled) = {
@@ -397,6 +402,7 @@ async fn run_8904_conn(
     shared: &SharedRef,
     backend: &Arc<dyn ClipboardBackend>,
     cancel: &mut watch::Receiver<bool>,
+    writer_reaped: &mut bool,
 ) -> Result<()> {
     // handshake: command:1 (announce) + command:5 (request clipboard), byteC=100
     {
@@ -497,6 +503,7 @@ async fn run_8904_conn(
                 continue 'read;
             }
             r = &mut *writer => {
+                *writer_reaped = true;
                 if let Err(e) = r {
                     tracing::debug!(err = %e, "8904 writer task ended");
                 }
@@ -700,7 +707,7 @@ async fn on_frame(frame: &RuyingFrame, shared: &SharedRef, backend: &Arc<dyn Cli
 async fn fetch_image_task(img: clip::ImageRef, shared: SharedRef, backend: Arc<dyn ClipboardBackend>) {
     let (pk, piv, pid, host, port, mut cancel) = {
         let sh = shared.lock().await;
-        if sh.is_cancelled() {
+        if sh.is_cancelled() || !sh.apply_incoming {
             return;
         }
         (sh.phone_key.clone(), sh.phone_iv.clone(), sh.phone_id.clone(), sh.fetch_host.clone(), sh.fetch_port, sh.cancel.clone())
@@ -758,9 +765,10 @@ async fn fetch_image_task(img: clip::ImageRef, shared: SharedRef, backend: Arc<d
     let mime = mime_from_path(&img.path).to_string();
     let b = backend.clone();
     let cancel_check = cancel.clone();
+    let shared_for_check = shared.clone();
     let set = tokio::task::spawn_blocking(move || {
-        if *cancel_check.borrow() {
-            return Err(anyhow::anyhow!("clipboard disabled"));
+        if *cancel_check.borrow() || !shared_for_check.blocking_lock().apply_incoming {
+            return Err(anyhow::anyhow!("clipboard receive disabled or cancelled"));
         }
         b.set_image(&bytes, &mime)
     })
@@ -1202,9 +1210,11 @@ async fn wait_until(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RoundOutcome {
     Up,
     Failed,
+    RelayTimeout,
     Stop,
 }
 
@@ -1287,11 +1297,30 @@ async fn run_clipboard_supervisor(
             {
                 RoundOutcome::Up => continue 'outer,
                 RoundOutcome::Stop => return,
-                RoundOutcome::Failed => {
-                    if let Some(phone_ip) = vdfs_reset_host.as_deref() {
-                        tracing::warn!(%phone_ip, "clipboard: sending vdfs 8903 reset before retry");
-                        if let Err(e) = reset_phone_vdfs(phone_ip).await {
-                            tracing::warn!(err = %e, %phone_ip, "clipboard: vdfs 8903 reset failed");
+                outcome @ (RoundOutcome::Failed | RoundOutcome::RelayTimeout) => {
+                    // 8903 disconnect frame clears a stale vdfs record for this IP; only
+                    // poke it when handshake succeeded (ready sent) but 8904 never came
+                    // back, NOT when the phone simply never replied. Never poke while a
+                    // connection is already coming back Up, and stay cancellable.
+                    
+                    let do_vdfs_reset = outcome == RoundOutcome::RelayTimeout;
+                    if do_vdfs_reset {
+                        if let Some(phone_ip) = vdfs_reset_host.as_deref() {
+                            tracing::warn!(%phone_ip, "clipboard: relay timed out — sending vdfs 8903 reset before retry");
+                            tokio::select! {
+                                biased;
+                                r = cancel_rx.changed() => { let _ = r; return; }
+                                r = dead_rx.changed() => { let _ = r; return; }
+                                r = link_rx.changed() => {
+                                    if r.is_err() { return; }
+                                    if *link_rx.borrow() == ClipLink::Up { continue 'outer; }
+                                }
+                                r = tokio::time::timeout(Duration::from_secs(5), reset_phone_vdfs(phone_ip)) => match r {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(e)) => tracing::warn!(err = %e, %phone_ip, "clipboard: vdfs 8903 reset failed"),
+                                    Err(_) => tracing::warn!(%phone_ip, "clipboard: vdfs 8903 reset timed out"),
+                                }
+                            }
                         }
                     }
                     shared.lock().await.link.send_if_modified(|l| {
@@ -1335,12 +1364,12 @@ async fn send_control_interruptible(
     msg: String,
     cancel: &mut watch::Receiver<bool>,
     dead: &mut watch::Receiver<Option<DeadReason>>,
-) -> bool {
+) -> Option<bool> {
     tokio::select! {
         biased;
-        r = cancel.changed() => { let _ = r; false }
-        r = dead.changed() => { let _ = r; false }
-        r = tokio::time::timeout(Duration::from_secs(2), control.send(msg)) => matches!(r, Ok(Ok(()))),
+        r = cancel.changed() => { let _ = r; None }
+        r = dead.changed() => { let _ = r; None }
+        r = tokio::time::timeout(Duration::from_secs(2), control.send(msg)) => Some(matches!(r, Ok(Ok(())))),
     }
 }
 
@@ -1382,8 +1411,13 @@ async fn run_handshake_round(
                 SHADOW_REPLY_WAIT.as_secs()
             );
         }
-        if !send_control_interruptible(control, startup_msg.to_string(), cancel, dead).await {
-            return RoundOutcome::Stop;
+        match send_control_interruptible(control, startup_msg.to_string(), cancel, dead).await {
+            None => return RoundOutcome::Stop,
+            Some(false) => {
+                tracing::warn!("clipboard: control WS enqueue timed out/failed; will retry after backoff");
+                return RoundOutcome::Failed;
+            }
+            Some(true) => {}
         }
         if attempt == 0 && allow_cached_shadow {
             // Compatibility with the initial arming: the phone may have announced
@@ -1475,7 +1509,7 @@ async fn await_relay_round(
                     secs = RELAY_CONNECT_WAIT.as_secs(),
                     "clipboard: phone answered but didn't connect to 8904 in time"
                 );
-                return RoundOutcome::Failed;
+                return RoundOutcome::RelayTimeout;
             }
         }
     }
@@ -1671,6 +1705,26 @@ mod tests {
         let sh = shared.lock().await;
         assert!(sh.outgoing.is_none(), "outgoing must be cleared even on RST error (`?` path)");
         assert_eq!(*sh.link.borrow(), ClipLink::Down);
+    }
+
+    #[tokio::test]
+    async fn run_8904_conn_marks_completed_writer_reaped() {
+        let shared = make_shared(None);
+        let backend: Arc<dyn ClipboardBackend> = TestBackend::with_text("init");
+        let (client, server) = pair().await;
+        let (_cr, _cw) = client.into_split(); // keep peer socket open & silent
+        let (mut rd, _wr) = server.into_split();
+        let (tx, _rx) = mpsc::channel(8);
+        let mut writer = tokio::spawn(async {}); // finishes immediately -> writer branch wins
+        let (_cancel_tx, mut cancel) = watch::channel(false); // keep sender alive so cancel.changed() pends
+        let mut writer_reaped = false;
+        let _ = timeout(
+            Duration::from_secs(3),
+            run_8904_conn(&mut rd, &mut writer, &tx, &shared, &backend, &mut cancel, &mut writer_reaped),
+        )
+        .await
+        .expect("run_8904_conn should exit when writer ends");
+        assert!(writer_reaped, "writer branch reaped JoinHandle; outer must not await it again");
     }
 
     #[tokio::test]
