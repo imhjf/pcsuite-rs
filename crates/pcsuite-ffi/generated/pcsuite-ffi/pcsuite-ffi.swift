@@ -372,6 +372,22 @@ extension PcSessionRef {
         __swift_bridge__$PcSession$stop_notify(ptr)
     }
 
+    public func enable_call_probe() {
+        __swift_bridge__$PcSession$enable_call_probe(ptr)
+    }
+
+    public func next_call_probe() -> RustString {
+        RustString(ptr: __swift_bridge__$PcSession$next_call_probe(ptr))
+    }
+
+    public func stop_call_probe() {
+        __swift_bridge__$PcSession$stop_call_probe(ptr)
+    }
+
+    public func probe_call_wss(_ port: Int64) -> RustString {
+        RustString(ptr: __swift_bridge__$PcSession$probe_call_wss(ptr, port))
+    }
+
     public func enable_backup<GenericIntoRustString: IntoRustString>(_ root: GenericIntoRustString, _ history: GenericIntoRustString) throws -> () {
         try { let val = __swift_bridge__$PcSession$enable_backup(ptr, { let rustString = root.intoRustString(); rustString.isOwned = false; return rustString.ptr }(), { let rustString = history.intoRustString(); rustString.isOwned = false; return rustString.ptr }()); if val != nil { throw RustString(ptr: val!) } else { return } }()
     }

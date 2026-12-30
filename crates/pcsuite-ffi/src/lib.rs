@@ -164,6 +164,23 @@ mod ffi {
         // Ask the notify poller to stop (mirror of stop_verify for notifications).
         fn stop_notify(&self);
 
+        // Experimental call-relay (telephone_handoff) diagnostic probe. Off by
+        // default; enable only on explicit user action. Sends one PC_CONFIG
+        // (phoneCall:true) on the shared control WS and emits ONLY sanitized
+        // summaries (field names, switch booleans, numeric states, string
+        // lengths) — never caller numbers, locations, or text bodies.
+        fn enable_call_probe(&self);
+        // Block (bounded ~300ms poll) for the next sanitized probe line; empty =
+        // stopped or session control WS ended. Poll on a background thread.
+        fn next_call_probe(&self) -> String;
+        // Stop the shared-WS call probe task (idempotent).
+        fn stop_call_probe(&self);
+        // Probe wss://<data_ip>:<port>/telephone_handoff/control using the
+        // official subprotocol-only token auth, send ONLY heartbeat pings and
+        // listen ~10s. Returns newline-joined sanitized lines. Never sends
+        // answer/reject/hangup commands. Blocks up to ~25s: call off main thread.
+        fn probe_call_wss(&self, port: i64) -> String;
+
         // Whole-device backup (整机备份). USB sessions only: the phone refuses it
         // over Wi-Fi. Opens the phone's /backup/message channel and serves its
         // backup app from `root` (created when missing); `history` lists earlier
@@ -588,6 +605,10 @@ pub struct PcSession {
     // Notification relay — mirror of the verify channel/stop pair.
     notify_rx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<String>>>,
     notify_stop: std::sync::atomic::AtomicBool,
+    // Experimental call-relay probe (shared-WS subscription + cancel handle).
+    call_probe_rx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<String>>>,
+    call_probe_stop: std::sync::atomic::AtomicBool,
+    call_probe_cancel: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     // Whole-device backup channel and its event poller (mirror of notify).
     backup: tokio::sync::Mutex<Option<pcsuite_core::backup::BackupHandle>>,
     backup_rx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<String>>>,
@@ -1044,6 +1065,69 @@ impl PcSession {
 
     fn stop_notify(&self) {
         self.notify_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn enable_call_probe(&self) {
+        use std::sync::atomic::Ordering;
+        if self.call_probe_cancel.lock().unwrap().is_some() {
+            return; // already armed
+        }
+        self.call_probe_stop.store(false, Ordering::Relaxed);
+        let (line_tx, line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        *self.call_probe_rx.lock().unwrap() = Some(line_rx);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        *self.call_probe_cancel.lock().unwrap() = Some(cancel_tx);
+        rt().block_on(async {
+            let control = self.session.lock().await.control();
+            tokio::spawn(pcsuite_core::callprobe::run_control_probe(
+                control, line_tx, cancel_rx,
+            ));
+        });
+    }
+
+    fn next_call_probe(&self) -> String {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        let rx = self.call_probe_rx.lock().unwrap().take();
+        let Some(mut rx) = rx else { return String::new() };
+        let msg = rt().block_on(async {
+            loop {
+                if self.call_probe_stop.load(Ordering::Relaxed) {
+                    return None;
+                }
+                match tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+                    Ok(v) => return v,
+                    Err(_) => continue,
+                }
+            }
+        });
+        *self.call_probe_rx.lock().unwrap() = Some(rx);
+        msg.unwrap_or_default()
+    }
+
+    fn stop_call_probe(&self) {
+        use std::sync::atomic::Ordering;
+        self.call_probe_stop.store(true, Ordering::Relaxed);
+        if let Some(tx) = self.call_probe_cancel.lock().unwrap().take() {
+            let _ = tx.send(true);
+        }
+    }
+
+    fn probe_call_wss(&self, port: i64) -> String {
+        use std::time::Duration;
+        let p: u16 = if port <= 0 || port > 65535 { 10381 } else { port as u16 };
+        let lines = rt().block_on(async {
+            match tokio::time::timeout(
+                Duration::from_secs(25),
+                pcsuite_core::callprobe::run_wss_control_probe(&self.data_ip, p, &self.token, 10),
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(_) => vec!["wss probe exceeded 25s hard timeout".to_string()],
+            }
+        });
+        lines.join("\n")
     }
 
     fn enable_backup(&self, root: String, history: String) -> Result<(), String> {
@@ -2392,6 +2476,9 @@ fn pcsuite_connect_usb() -> Result<PcSession, String> {
         verify_stop: std::sync::atomic::AtomicBool::new(false),
         notify_rx: std::sync::Mutex::new(None),
         notify_stop: std::sync::atomic::AtomicBool::new(false),
+        call_probe_rx: std::sync::Mutex::new(None),
+        call_probe_stop: std::sync::atomic::AtomicBool::new(false),
+        call_probe_cancel: std::sync::Mutex::new(None),
         backup: tokio::sync::Mutex::new(None),
         backup_rx: std::sync::Mutex::new(None),
         backup_stop: std::sync::atomic::AtomicBool::new(false),
@@ -2511,6 +2598,9 @@ fn build_wlan_session(
         verify_stop: std::sync::atomic::AtomicBool::new(false),
         notify_rx: std::sync::Mutex::new(None),
         notify_stop: std::sync::atomic::AtomicBool::new(false),
+        call_probe_rx: std::sync::Mutex::new(None),
+        call_probe_stop: std::sync::atomic::AtomicBool::new(false),
+        call_probe_cancel: std::sync::Mutex::new(None),
         backup: tokio::sync::Mutex::new(None),
         backup_rx: std::sync::Mutex::new(None),
         backup_stop: std::sync::atomic::AtomicBool::new(false),

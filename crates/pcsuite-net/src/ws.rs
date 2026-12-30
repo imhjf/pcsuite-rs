@@ -75,6 +75,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsClient<S> {
              Sec-WebSocket-Key: {key}\r\n\
              Host: {host}\r\n\r\n"
         );
+        self.upgrade_raw(&req).await
+    }
+
+    /// Subprotocol-only upgrade (official `phonecall` 10381 handshake): carries
+    /// the token in `Sec-WebSocket-Protocol` and omits `newToken`/`token`/
+    /// `self_device` headers. Returns the HTTP status line.
+    pub async fn upgrade_subprotocol_only(
+        &mut self,
+        host: &str,
+        path: &str,
+        subprotocol: &str,
+    ) -> std::io::Result<String> {
+        let key = STANDARD.encode(rand_bytes::<16>());
+        let req = format!(
+            "GET {path} HTTP/1.1\r\n\
+             Sec-WebSocket-Protocol: {subprotocol}\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: {key}\r\n\
+             Host: {host}\r\n\r\n"
+        );
+        self.upgrade_raw(&req).await
+    }
+
+    async fn upgrade_raw(&mut self, req: &str) -> std::io::Result<String> {
         self.stream.write_all(req.as_bytes()).await?;
         self.stream.flush().await?;
 

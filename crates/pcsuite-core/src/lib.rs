@@ -11,6 +11,7 @@
 
 pub mod adb;
 pub mod backup;
+pub mod callprobe;
 pub mod clipboard;
 pub mod cloud;
 pub mod cloudshare;
@@ -30,6 +31,7 @@ pub mod vdfs;
 pub mod verify;
 pub mod wsconn;
 
+pub use callprobe::{run_control_probe, run_wss_control_probe};
 pub use clipboard::{run_clipboard, ClipLink, ClipboardBackend, ClipboardConfig};
 pub use cloud::{Account, CloudDevice, ConnectCenter, PhoneTarget};
 pub use connect::{
