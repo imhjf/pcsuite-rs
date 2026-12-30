@@ -830,7 +830,7 @@ async fn watcher(shared: SharedRef, backend: Arc<dyn ClipboardBackend>, device_n
         if !cur.is_empty() {
             // Decide a route *without* touching last_text/mark yet. Dedup state is
             // updated only once the frame is enqueued on 8904 or the control WS
-            // accepted the message, so a failed send is retried on the next tick.
+            // socket write completed, so a failed send is retried on the next tick.
             let (relay, control_msg, relay_available, ws_fits) = {
                 let sh = shared.lock().await;
                 if sh.is_cancelled() || sh.last_text.as_deref() == Some(cur.as_str()) || sh.recently_synced(&cur) {
@@ -860,7 +860,14 @@ async fn watcher(shared: SharedRef, backend: Arc<dyn ClipboardBackend>, device_n
             // and the path we can confirm it consumes; 8904 byteC=2 text frames can
             // be dropped by the phone even while its 8904 socket stays ESTABLISHED.
             if let Some((control, msg)) = control_msg {
-                if matches!(timeout(Duration::from_secs(2), control.send(msg)).await, Ok(Ok(()))) {
+                // `control.send` is enqueue-only: if `control_task`'s socket write then
+                // fails it drops the ack, which surfaces here as Err so we can still
+                // fall back to 8904 on this tick instead of losing the text.
+                let ws_written = match timeout(Duration::from_secs(2), control.send_acked(msg)).await {
+                    Ok(Ok(ack_rx)) => matches!(timeout(Duration::from_secs(2), ack_rx).await, Ok(Ok(()))),
+                    _ => false,
+                };
+                if ws_written {
                     let mut sh = shared.lock().await;
                     sh.last_text = Some(cur.clone());
                     sh.mark(&cur);
@@ -1174,7 +1181,7 @@ pub(crate) fn spawn_clipboard_supervisor(
     dead_rx: watch::Receiver<Option<DeadReason>>,
     vdfs_reset_host: Option<String>,
 ) -> JoinHandle<()> {
-    tokio::spawn(run_clipboard_supervisor(control, shared, startup_msg, dead_rx, vdfs_reset_host))
+    tokio::spawn(run_clipboard_supervisor(control, shared, startup_msg, dead_rx, vdfs_reset_host, VDFS_SERVER_PORT))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1224,6 +1231,7 @@ async fn run_clipboard_supervisor(
     startup_msg: String,
     mut dead_rx: watch::Receiver<Option<DeadReason>>,
     vdfs_reset_host: Option<String>,
+    vdfs_port: u16,
 ) {
     let (mut cancel_rx, mut link_rx) = {
         let sh = shared.lock().await;
@@ -1315,7 +1323,7 @@ async fn run_clipboard_supervisor(
                                     if r.is_err() { return; }
                                     if *link_rx.borrow() == ClipLink::Up { continue 'outer; }
                                 }
-                                r = tokio::time::timeout(Duration::from_secs(5), reset_phone_vdfs(phone_ip)) => match r {
+                                r = tokio::time::timeout(Duration::from_secs(5), reset_phone_vdfs(phone_ip, vdfs_port)) => match r {
                                     Ok(Ok(())) => {}
                                     Ok(Err(e)) => tracing::warn!(err = %e, %phone_ip, "clipboard: vdfs 8903 reset failed"),
                                     Err(_) => tracing::warn!(%phone_ip, "clipboard: vdfs 8903 reset timed out"),
@@ -1518,13 +1526,10 @@ async fn await_relay_round(
 /// Ask the phone's vdfs TCP server (8903) to drop any stale PC connection entry
 /// matching our IP (`p3/b.java` `-127` → `handleDisconnect`), then pause briefly
 /// so the phone's handler finishes removing the entry before we re-handshake.
-async fn reset_phone_vdfs(phone_ip: &str) -> Result<()> {
-    let mut stream = timeout(
-        Duration::from_secs(2),
-        TcpStream::connect((phone_ip, VDFS_SERVER_PORT)),
-    )
-    .await
-    .with_context(|| format!("connect {phone_ip}:{VDFS_SERVER_PORT} timed out"))??;
+async fn reset_phone_vdfs(phone_ip: &str, port: u16) -> Result<()> {
+    let mut stream = timeout(Duration::from_secs(2), TcpStream::connect((phone_ip, port)))
+        .await
+        .with_context(|| format!("connect {phone_ip}:{port} timed out"))??;
     stream.set_nodelay(true).ok();
     stream.write_all(&VDFS_DISCONNECT_FRAME).await?;
     stream.flush().await?;
@@ -1792,12 +1797,39 @@ mod tests {
 
         let item = timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().expect("WS message");
         assert_eq!(clip::control_clip_text_from(&item.text), Some("short-text-over-ws"));
+        if let Some(ack) = item.ack { let _ = ack.send(()); } // simulate socket write completion
+        pump().await;
         assert_eq!(shared.lock().await.last_text.as_deref(), Some("short-text-over-ws"));
         assert!(rx_ok.try_recv().is_err(), "short text on WS must not also go to 8904");
 
         let extra = timeout(Duration::from_millis(1500), out_rx.recv()).await;
         assert!(extra.is_err(), "already-sent text must not be re-pushed (got {extra:?})");
         wh.abort();
+        let _ = wh.await;
+    }
+
+    #[tokio::test]
+    async fn watcher_falls_back_to_8904_when_ws_socket_write_drops_ack() {
+        let (control, mut out_rx, _in_tx, _shadow_tx) = ControlHandle::test_control();
+        // Simulate `control_task` socket write failing: it drops Outbound (and its ack
+        // sender) without sending on the ack channel, exactly as session.rs `break 'run`.
+        let drain_task = tokio::spawn(async move { while let Some(_item) = out_rx.recv().await { /* drop drops ack */ } });
+        let shared = make_shared(Some(control));
+        let (tx_ok, mut rx_ok) = mpsc::channel::<Vec<u8>>(16);
+        shared.lock().await.outgoing = Some(tx_ok);
+
+        let backend = TestBackend::with_text("initial");
+        let wh = spawn_watcher(shared.clone(), backend.clone(), "Mac".into());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        backend.set_local("ws-socket-write-fails");
+
+        let frame = timeout(Duration::from_secs(4), rx_ok.recv()).await.unwrap().expect("fallback 8904 frame");
+        assert!(!frame.is_empty());
+        assert_eq!(shared.lock().await.last_text.as_deref(), Some("ws-socket-write-fails"));
+        let again = timeout(Duration::from_secs(2), rx_ok.recv()).await;
+        assert!(again.is_err(), "fallback send must dedup subsequent ticks");
+        wh.abort();
+        drain_task.abort();
         let _ = wh.await;
     }
 
@@ -1913,6 +1945,58 @@ mod tests {
         advance(Duration::from_secs(secs)).await;
         pump().await;
         drain_texts(rx)
+    }
+
+    async fn bind_fake_vdfs() -> (u16, mpsc::Receiver<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 9];
+                if tokio::io::AsyncReadExt::read_exact(&mut stream, &mut buf).await.is_ok() {
+                    let _ = tx.send(buf.to_vec()).await;
+                }
+            }
+        });
+        (port, rx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_8903_reset_only_after_relay_timeout_not_no_reply() {
+        // A) Handshake reply + ready, then 8904 never connects -> RelayTimeout -> 8903 reset sent.
+        let (port_a, mut frames_a) = bind_fake_vdfs().await;
+        let (control_a, mut out_rx_a, _in_tx_a, shadow_tx_a) = ControlHandle::test_control();
+        let shared_a = make_shared(Some(control_a.clone()));
+        let (_dead_tx_a, dead_rx_a) = watch::channel(None);
+        shared_a.lock().await.link.send_replace(ClipLink::Pending);
+        let sup_a = tokio::spawn(run_clipboard_supervisor(
+            control_a, shared_a, "TEST_STARTUP".into(), dead_rx_a, Some("127.0.0.1".into()), port_a,
+        ));
+        pump().await;
+        assert_eq!(startup_count(&drain_texts(&mut out_rx_a), "TEST_STARTUP"), 1);
+        push_phone_reply(&shadow_tx_a, "fresh_key_0123456789abcdef0123456", "phone_x");
+        pump().await;
+        assert!(drain_texts(&mut out_rx_a).contains(&clip::shadow_ready()), "ready sent after phone key");
+        let _ = step_secs(&mut out_rx_a, 5).await;
+        for _ in 0..5 { advance(Duration::from_millis(400)).await; pump().await; }
+        let got = timeout(Duration::from_millis(50), frames_a.recv()).await.unwrap().expect("8903 reset frame");
+        assert_eq!(got.as_slice(), &VDFS_DISCONNECT_FRAME);
+        sup_a.abort();
+
+        // B) Phone never replies -> Failed (not RelayTimeout) -> NO 8903 frame.
+        let (port_b, mut frames_b) = bind_fake_vdfs().await;
+        let (control_b, mut out_rx_b, _in_tx_b, _shadow_tx_b) = ControlHandle::test_control();
+        let shared_b = make_shared(Some(control_b.clone()));
+        let (_dead_tx_b, dead_rx_b) = watch::channel(None);
+        shared_b.lock().await.link.send_replace(ClipLink::Pending);
+        let sup_b = tokio::spawn(run_clipboard_supervisor(
+            control_b, shared_b, "TEST_STARTUP".into(), dead_rx_b, Some("127.0.0.1".into()), port_b,
+        ));
+        let _ = step_secs(&mut out_rx_b, 10).await;
+        pump().await;
+        assert!(frames_b.try_recv().is_err(), "no SHADOW reply must NOT trigger an 8903 reset frame");
+        sup_b.abort();
     }
 
     #[tokio::test(start_paused = true)]
