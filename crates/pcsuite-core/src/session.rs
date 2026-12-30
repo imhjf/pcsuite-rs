@@ -531,6 +531,9 @@ impl Session {
             connect_type: &cfg.connect_type,
         };
         let startup_msg = clip::shadow_startup(&pcinfo, 8904, 5679);
+        // Over Wi-Fi / Tailscale, pass the phone IP so a failed round can poke 8903
+        // to clear any stale vdfs record for this Mac's IP before re-handshaking.
+        let vdfs_reset_host = (cfg.connect_type != "USB").then(|| cfg.data_ip.clone());
 
         self.clip_link.send_replace(ClipLink::Pending);
         let server_task = clipboard::spawn_8904_server(listener, shared.clone(), backend.clone());
@@ -539,6 +542,7 @@ impl Session {
             shared.clone(),
             startup_msg.clone(),
             self.dead_rx.clone(),
+            vdfs_reset_host,
         );
         let dir_tasks = start_clip_direction_tasks(&cfg, &shared, &backend, &self.control).await;
 

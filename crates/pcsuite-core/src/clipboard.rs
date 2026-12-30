@@ -1137,6 +1137,15 @@ pub const SHADOW_STARTUP_RESENDS: u32 = 2;
 /// normally does within ~0.2s, over Wi-Fi and USB alike.
 pub const RELAY_CONNECT_WAIT: Duration = Duration::from_secs(5);
 
+/// Phone-side vdfs `CONNECT_DeviceServer` port (`q3/a.b()`).
+const VDFS_SERVER_PORT: u16 = 8903;
+
+/// 1-byte `-127` (`0x81`) payload with its 8-byte BE64 length prefix.
+/// Receiving this on 8903 triggers `handleDisconnect` (`p3/b.java` → `l3/r.b()`),
+/// which clears the stale `DeviceInfoInternal` and `DeviceClient` for the sender's
+/// IP without being blocked by `connectStatus == 0`.
+const VDFS_DISCONNECT_FRAME: [u8; 9] = [0, 0, 0, 0, 0, 0, 0, 1, 0x81];
+
 /// Recovery cadence after a failed handshake round or an unexpected drop:
 /// 5 s settle debounce (no-op if the phone reconnects on its own), then 15 s /
 /// 60 s backoff between failed rounds, then 5-minute cooldowns. Budget resets
@@ -1155,8 +1164,9 @@ pub(crate) fn spawn_clipboard_supervisor(
     shared: SharedRef,
     startup_msg: String,
     dead_rx: watch::Receiver<Option<DeadReason>>,
+    vdfs_reset_host: Option<String>,
 ) -> JoinHandle<()> {
-    tokio::spawn(run_clipboard_supervisor(control, shared, startup_msg, dead_rx))
+    tokio::spawn(run_clipboard_supervisor(control, shared, startup_msg, dead_rx, vdfs_reset_host))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1203,6 +1213,7 @@ async fn run_clipboard_supervisor(
     shared: SharedRef,
     startup_msg: String,
     mut dead_rx: watch::Receiver<Option<DeadReason>>,
+    vdfs_reset_host: Option<String>,
 ) {
     let (mut cancel_rx, mut link_rx) = {
         let sh = shared.lock().await;
@@ -1277,6 +1288,12 @@ async fn run_clipboard_supervisor(
                 RoundOutcome::Up => continue 'outer,
                 RoundOutcome::Stop => return,
                 RoundOutcome::Failed => {
+                    if let Some(phone_ip) = vdfs_reset_host.as_deref() {
+                        tracing::warn!(%phone_ip, "clipboard: sending vdfs 8903 reset before retry");
+                        if let Err(e) = reset_phone_vdfs(phone_ip).await {
+                            tracing::warn!(err = %e, %phone_ip, "clipboard: vdfs 8903 reset failed");
+                        }
+                    }
                     shared.lock().await.link.send_if_modified(|l| {
                         if *l == ClipLink::Up || *l == ClipLink::Off {
                             return false;
@@ -1462,6 +1479,23 @@ async fn await_relay_round(
             }
         }
     }
+}
+
+/// Ask the phone's vdfs TCP server (8903) to drop any stale PC connection entry
+/// matching our IP (`p3/b.java` `-127` → `handleDisconnect`), then pause briefly
+/// so the phone's handler finishes removing the entry before we re-handshake.
+async fn reset_phone_vdfs(phone_ip: &str) -> Result<()> {
+    let mut stream = timeout(
+        Duration::from_secs(2),
+        TcpStream::connect((phone_ip, VDFS_SERVER_PORT)),
+    )
+    .await
+    .with_context(|| format!("connect {phone_ip}:{VDFS_SERVER_PORT} timed out"))??;
+    stream.set_nodelay(true).ok();
+    stream.write_all(&VDFS_DISCONNECT_FRAME).await?;
+    stream.flush().await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    Ok(())
 }
 
 /// If `t` is a phone SHADOW_LIKE reply carrying a key, store it and send `ready`.
@@ -1835,7 +1869,7 @@ mod tests {
         let _keep_dead = dead_tx;
         shared.lock().await.link.send_replace(ClipLink::Up);
 
-        let sup = spawn_clipboard_supervisor(control, shared.clone(), "TEST_STARTUP".into(), dead_rx);
+        let sup = spawn_clipboard_supervisor(control, shared.clone(), "TEST_STARTUP".into(), dead_rx, None);
         pump().await;
         assert_eq!(drain_texts(&mut out_rx).len(), 0);
 
@@ -1869,7 +1903,7 @@ mod tests {
         let shared = make_shared(Some(control.clone()));
         let (_dead_tx, dead_rx) = watch::channel(None);
         shared.lock().await.link.send_replace(ClipLink::Up);
-        let sup = spawn_clipboard_supervisor(control, shared.clone(), "TEST_STARTUP".into(), dead_rx);
+        let sup = spawn_clipboard_supervisor(control, shared.clone(), "TEST_STARTUP".into(), dead_rx, None);
         pump().await;
         assert!(drain_texts(&mut out_rx).is_empty());
 
@@ -1922,7 +1956,7 @@ mod tests {
         let shared = make_shared(Some(control.clone()));
         let (_dead_tx, dead_rx) = watch::channel(None);
         shared.lock().await.link.send_replace(ClipLink::Pending);
-        let sup = spawn_clipboard_supervisor(control, shared.clone(), "TEST_STARTUP".into(), dead_rx);
+        let sup = spawn_clipboard_supervisor(control, shared.clone(), "TEST_STARTUP".into(), dead_rx, None);
         pump().await;
         assert_eq!(startup_count(&drain_texts(&mut out_rx), "TEST_STARTUP"), 1);
 
@@ -1957,7 +1991,7 @@ mod tests {
         let shared = make_shared(Some(control.clone()));
         let (_dead_tx, dead_rx) = watch::channel(None);
         shared.lock().await.link.send_replace(ClipLink::Pending);
-        let sup = spawn_clipboard_supervisor(control, shared.clone(), "TEST_STARTUP".into(), dead_rx);
+        let sup = spawn_clipboard_supervisor(control, shared.clone(), "TEST_STARTUP".into(), dead_rx, None);
         pump().await;
         assert_eq!(startup_count(&drain_texts(&mut out_rx), "TEST_STARTUP"), 1);
         advance(Duration::from_secs(1)).await;
@@ -1975,7 +2009,7 @@ mod tests {
         shared2.lock().await.link.send_replace(ClipLink::Up);
         let (cancel2_tx, cancel2_rx) = watch::channel(false);
         shared2.lock().await.cancel = cancel2_rx;
-        let sup2 = spawn_clipboard_supervisor(control2, shared2.clone(), "TEST_STARTUP".into(), dead_rx2);
+        let sup2 = spawn_clipboard_supervisor(control2, shared2.clone(), "TEST_STARTUP".into(), dead_rx2, None);
         pump().await;
         shared2.lock().await.link.send_replace(ClipLink::Down);
         advance(Duration::from_secs(2)).await;
@@ -1990,7 +2024,7 @@ mod tests {
         let shared3 = make_shared(Some(control3.clone()));
         let (dead3_tx, dead_rx3) = watch::channel(None);
         shared3.lock().await.link.send_replace(ClipLink::Pending);
-        let sup3 = spawn_clipboard_supervisor(control3, shared3, "TEST_STARTUP".into(), dead_rx3);
+        let sup3 = spawn_clipboard_supervisor(control3, shared3, "TEST_STARTUP".into(), dead_rx3, None);
         pump().await;
         assert_eq!(drain_texts(&mut out_rx3).len(), 1);
         dead3_tx.send_replace(Some(DeadReason::Lost));
