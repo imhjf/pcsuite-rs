@@ -62,6 +62,30 @@ fn sorted_keys(obj: &serde_json::Map<String, Value>, max: usize) -> String {
     keys.join(",")
 }
 
+/// Non-reversible 32-bit FNV-1a tag so repeated events from the same call
+/// session can be correlated in logs WITHOUT printing the raw sessionId.
+fn session_tag(v: &Value) -> Option<String> {
+    let s = v.as_str()?;
+    if s.is_empty() { return None; }
+    let mut h: u32 = 0x811c9dc5;
+    for b in s.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
+    Some(format!("0x{h:08x}/len{}", s.chars().count()))
+}
+
+/// Accept ONLY pure-digit strings of <=10 digits (e.g. a `text` carrying a
+/// numeric callState), never arbitrary text.
+fn safe_numeric_text(v: &Value) -> Option<String> {
+    let s = v.as_str()?;
+    if !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()) {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
 /// Only numbers, booleans, or pure-digit short numeric strings are permitted
 /// into summaries from an allowlisted key.
 fn safe_scalar(v: &Value) -> Option<String> {
@@ -125,6 +149,7 @@ pub fn sanitize_control_text(text: &str) -> Option<String> {
             "isMuted",
             "keepActiveTime",
             "numberMarkType",
+            "isVideoCall",
         ] {
             if let Some(val) = obj.get(f).and_then(safe_scalar) {
                 parts.push(format!("{f}={val}"));
@@ -141,7 +166,7 @@ pub fn sanitize_control_text(text: &str) -> Option<String> {
     if text.starts_with("forward_telecom_message:") {
         let off = "forward_telecom_message:".len();
         let mut s = format!(
-            "forward_telecom_message: bytes={} (content withheld)",
+            "forward_telecom_message: bytes={} (non-numeric content withheld)",
             text.len()
         );
         if let Some(obj) = parse_json_obj_after(text, off) {
@@ -151,6 +176,18 @@ pub fn sanitize_control_text(text: &str) -> Option<String> {
                 if let Some(n) = obj.get(f).and_then(Value::as_i64) {
                     s.push_str(&format!(" {f}={n}"));
                 }
+            }
+            if let Some(num_t) = obj.get("text").and_then(safe_numeric_text) {
+                s.push_str(&format!(" text={num_t}"));
+            } else if let Some(ts) = obj.get("text").and_then(Value::as_str) {
+                s.push_str(&format!(
+                    " text_chars={} text_has_ping={}",
+                    ts.chars().count(),
+                    ts.contains("ping")
+                ));
+            }
+            if let Some(tag) = obj.get("sessionId").and_then(session_tag) {
+                s.push_str(&format!(" session_tag={tag}"));
             }
         }
         return Some(s);
@@ -524,5 +561,31 @@ mod tests {
         assert!(!req.contains("newToken:"), "{req}");
         assert!(!req.contains("\r\ntoken:"), "{req}");
         assert!(!req.contains("self_device:"), "{req}");
+    }
+
+    #[test]
+    fn forward_numeric_text_and_session_tag_are_safe() {
+        let raw1 = r#"forward_telecom_message:{"id":14,"action":8,"sessionId":"SECRET-SESSION-UUID-12345","text":"7"}"#;
+        let raw2 = r#"forward_telecom_message:{"id":14,"action":8,"sessionId":"SECRET-SESSION-UUID-12345","text":"4"}"#;
+        let raw3 = r#"forward_telecom_message:{"id":14,"action":8,"sessionId":"OTHER-SESSION-99","text":"caller=13800138000"}"#;
+        let s1 = sanitize_control_text(raw1).unwrap();
+        let s2 = sanitize_control_text(raw2).unwrap();
+        let s3 = sanitize_control_text(raw3).unwrap();
+        assert!(s1.contains(" text=7"), "{s1}");
+        assert!(s2.contains(" text=4"), "{s2}");
+        // Same sessionId -> same tag; different -> different tag; raw never printed.
+        let tag1: String = s1.split_whitespace().find(|w| w.starts_with("session_tag=")).unwrap().into();
+        let tag2: String = s2.split_whitespace().find(|w| w.starts_with("session_tag=")).unwrap().into();
+        let tag3: String = s3.split_whitespace().find(|w| w.starts_with("session_tag=")).unwrap().into();
+        assert_eq!(tag1, tag2);
+        assert_ne!(tag1, tag3);
+        for s in [&s1, &s2, &s3] {
+            assert!(!s.contains("SECRET-SESSION"), "{s}");
+            assert!(!s.contains("OTHER-SESSION"), "{s}");
+        }
+        assert!(!s3.contains("13800138000"), "{s3}");
+
+        let info = sanitize_control_text(r#"TELECOM_INFO:{"callState":2,"isVideoCall":true}"#).unwrap();
+        assert!(info.contains("isVideoCall=true"), "{info}");
     }
 }
