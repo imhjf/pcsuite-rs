@@ -12,6 +12,7 @@
 pub mod adb;
 pub mod backup;
 pub mod callprobe;
+pub mod callrelay;
 pub mod clipboard;
 pub mod cloud;
 pub mod cloudshare;

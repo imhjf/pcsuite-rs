@@ -181,6 +181,19 @@ mod ffi {
         // answer/reject/hangup commands. Blocks up to ~25s: call off main thread.
         fn probe_call_wss(&self, port: i64) -> String;
 
+        // Call relay MVP (session-scoped, default-off; full-duplex 10381 WSS).
+        // enable_call_relay(port) starts tasks; poll next_call_relay_event() and
+        // next_call_audio() on two background threads (empty / 0 bytes = stopped).
+        fn enable_call_relay(&self, port: i64);
+        fn next_call_relay_event(&self) -> String;
+        fn stop_call_relay(&self);
+        // cmd: "answer" | "hangup" | "mute_on" | "mute_off" | "audio_on" | "audio_off"
+        fn call_relay_cmd(&self, cmd: String);
+        // Push one base64-encoded ADTS AAC frame from Swift's mic encoder (non-blocking).
+        fn push_call_mic(&self, b64: String);
+        // Block up to ~300ms for one ADTS downlink frame; empty when stopped/timeout.
+        fn next_call_audio(&self) -> Vec<u8>;
+
         // Whole-device backup (整机备份). USB sessions only: the phone refuses it
         // over Wi-Fi. Opens the phone's /backup/message channel and serves its
         // backup app from `root` (created when missing); `history` lists earlier
@@ -609,6 +622,9 @@ pub struct PcSession {
     call_probe_rx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<String>>>,
     call_probe_stop: std::sync::atomic::AtomicBool,
     call_probe_cancel: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    call_relay: std::sync::Mutex<Option<pcsuite_core::callrelay::CallRelayHandle>>,
+    call_relay_rx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<String>>>,
+    call_relay_stop: std::sync::atomic::AtomicBool,
     // Whole-device backup channel and its event poller (mirror of notify).
     backup: tokio::sync::Mutex<Option<pcsuite_core::backup::BackupHandle>>,
     backup_rx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<String>>>,
@@ -1111,6 +1127,82 @@ impl PcSession {
         if let Some(tx) = self.call_probe_cancel.lock().unwrap().take() {
             let _ = tx.send(true);
         }
+    }
+
+    fn enable_call_relay(&self, port: i64) {
+        use std::sync::atomic::Ordering;
+        if self.call_relay.lock().unwrap().is_some() {
+            return;
+        }
+        self.call_relay_stop.store(false, Ordering::Relaxed);
+        let p: u16 = if port > 0 && port < 65536 { port as u16 } else { 10381 };
+        let control = rt().block_on(async { self.session.lock().await.control() });
+        let (handle, rx) = rt().block_on(async {
+            pcsuite_core::callrelay::spawn_call_relay(
+                control, self.data_ip.clone(), self.token.clone(), p,
+            )
+        });
+        *self.call_relay_rx.lock().unwrap() = Some(rx);
+        *self.call_relay.lock().unwrap() = Some(handle);
+    }
+
+    fn next_call_relay_event(&self) -> String {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        let rx = self.call_relay_rx.lock().unwrap().take();
+        let Some(mut rx) = rx else { return String::new() };
+        let msg = rt().block_on(async {
+            loop {
+                if self.call_relay_stop.load(Ordering::Relaxed) {
+                    return None;
+                }
+                match tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+                    Ok(v) => return v,
+                    Err(_) => continue,
+                }
+            }
+        });
+        *self.call_relay_rx.lock().unwrap() = Some(rx);
+        msg.unwrap_or_default()
+    }
+
+    fn stop_call_relay(&self) {
+        self.call_relay_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.call_relay.lock().unwrap().take() {
+            h.stop();
+            drop(h);
+        }
+    }
+
+    fn call_relay_cmd(&self, cmd: String) {
+        if let Some(h) = self.call_relay.lock().unwrap().as_ref() {
+            h.command(&cmd);
+        }
+    }
+
+    fn push_call_mic(&self, b64: String) {
+        let h = self.call_relay.lock().unwrap().clone();
+        if let Some(h) = h {
+            h.push_mic_b64(&b64);
+        }
+    }
+
+    fn next_call_audio(&self) -> Vec<u8> {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        let Some(h) = self.call_relay.lock().unwrap().clone() else { return Vec::new() };
+        rt().block_on(async {
+            loop {
+                if self.call_relay_stop.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                if let Some(v) = h.next_audio(Duration::from_millis(300)).await {
+                    if !v.is_empty() { return v; }
+                } else {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            }
+        })
     }
 
     fn probe_call_wss(&self, port: i64) -> String {
@@ -2479,6 +2571,9 @@ fn pcsuite_connect_usb() -> Result<PcSession, String> {
         call_probe_rx: std::sync::Mutex::new(None),
         call_probe_stop: std::sync::atomic::AtomicBool::new(false),
         call_probe_cancel: std::sync::Mutex::new(None),
+        call_relay: std::sync::Mutex::new(None),
+        call_relay_rx: std::sync::Mutex::new(None),
+        call_relay_stop: std::sync::atomic::AtomicBool::new(false),
         backup: tokio::sync::Mutex::new(None),
         backup_rx: std::sync::Mutex::new(None),
         backup_stop: std::sync::atomic::AtomicBool::new(false),
@@ -2601,6 +2696,9 @@ fn build_wlan_session(
         call_probe_rx: std::sync::Mutex::new(None),
         call_probe_stop: std::sync::atomic::AtomicBool::new(false),
         call_probe_cancel: std::sync::Mutex::new(None),
+        call_relay: std::sync::Mutex::new(None),
+        call_relay_rx: std::sync::Mutex::new(None),
+        call_relay_stop: std::sync::atomic::AtomicBool::new(false),
         backup: tokio::sync::Mutex::new(None),
         backup_rx: std::sync::Mutex::new(None),
         backup_stop: std::sync::atomic::AtomicBool::new(false),

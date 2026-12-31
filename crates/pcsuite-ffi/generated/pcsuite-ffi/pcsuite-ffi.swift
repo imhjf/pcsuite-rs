@@ -388,6 +388,30 @@ extension PcSessionRef {
         RustString(ptr: __swift_bridge__$PcSession$probe_call_wss(ptr, port))
     }
 
+    public func enable_call_relay(_ port: Int64) {
+        __swift_bridge__$PcSession$enable_call_relay(ptr, port)
+    }
+
+    public func next_call_relay_event() -> RustString {
+        RustString(ptr: __swift_bridge__$PcSession$next_call_relay_event(ptr))
+    }
+
+    public func stop_call_relay() {
+        __swift_bridge__$PcSession$stop_call_relay(ptr)
+    }
+
+    public func call_relay_cmd<GenericIntoRustString: IntoRustString>(_ cmd: GenericIntoRustString) {
+        __swift_bridge__$PcSession$call_relay_cmd(ptr, { let rustString = cmd.intoRustString(); rustString.isOwned = false; return rustString.ptr }())
+    }
+
+    public func push_call_mic<GenericIntoRustString: IntoRustString>(_ b64: GenericIntoRustString) {
+        __swift_bridge__$PcSession$push_call_mic(ptr, { let rustString = b64.intoRustString(); rustString.isOwned = false; return rustString.ptr }())
+    }
+
+    public func next_call_audio() -> RustVec<UInt8> {
+        RustVec(ptr: __swift_bridge__$PcSession$next_call_audio(ptr))
+    }
+
     public func enable_backup<GenericIntoRustString: IntoRustString>(_ root: GenericIntoRustString, _ history: GenericIntoRustString) throws -> () {
         try { let val = __swift_bridge__$PcSession$enable_backup(ptr, { let rustString = root.intoRustString(); rustString.isOwned = false; return rustString.ptr }(), { let rustString = history.intoRustString(); rustString.isOwned = false; return rustString.ptr }()); if val != nil { throw RustString(ptr: val!) } else { return } }()
     }
